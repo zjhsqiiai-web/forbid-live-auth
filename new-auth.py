@@ -594,13 +594,19 @@ class ForbidToken(discord.Client):
 
             if len(parts) < 2:
                 return await message.channel.send(
-                    f"❌ **{self.user.name}** Usage: `^song <query>` | `^song @user <query>` | `^song <channel> <query>`"
+                    f"❌ **{self.user.name}** Usage:\n"
+                    f"> `^song <query>`\n"
+                    f"> `^song @user <query>`\n"
+                    f"> `^song <channel_id or #channel> <query>`"
                 )
 
-            # -------- parse target --------
+            # ============================================================
+            # 1. PARSE TARGET + QUERY
+            # ============================================================
             target_user = None
             target_channel = None
             query_parts = list(parts[1:])
+
             if message.mentions:
                 target_user = message.mentions[0]
                 m = {f"<@{target_user.id}>", f"<@!{target_user.id}>"}
@@ -620,7 +626,9 @@ class ForbidToken(discord.Client):
             if not query:
                 return await message.channel.send(f"❌ **FORB1D** // No song query provided.")
 
-            # -------- sync channel id (None = each bot plays in its current VC) --------
+            # ============================================================
+            # 2. RESOLVE TARGET CHANNEL ID (None = each bot in its current VC)
+            # ============================================================
             sync_target_ch = None
             if target_channel:
                 sync_target_ch = target_channel.id
@@ -634,44 +642,67 @@ class ForbidToken(discord.Client):
                     if target_user in message.channel.recipients:
                         sync_target_ch = message.channel.id
 
-            # -------- shared state (created once, on first ^song ever) --------
+            # ============================================================
+            # 3. SHARED STATE (created once per process, shared by all bots)
+            # ============================================================
             _G = globals()
             if '_FORB1D_SYNC' not in _G:
                 _G['_FORB1D_SYNC'] = {
-                    'epoch': 0, 'url': None, 'title': None,
+                    'epoch': 0, 'url': None, 'title': None, 'duration': 0,
                     'drop_mono': 0.0, 'target_ch': None,
                     'active': False, 'claim_by': None, 'claim_at': 0.0,
                     'play_event': None, 'lock': asyncio.Lock(),
                 }
+            if '_FORB1D_LATENCY' not in _G:
+                _G['_FORB1D_LATENCY'] = {}
+            if '_FORB1D_LATENCY_LOCK' not in _G:
+                _G['_FORB1D_LATENCY_LOCK'] = asyncio.Lock()
+
             SYNC = _G['_FORB1D_SYNC']
             my_id = self.user.id
 
-            # -------- conductor election --------
+            self.loud_active = False   # ^song takes over from ^loud
+
+            # ============================================================
+            # 4. CONDUCTOR ELECTION
+            # ============================================================
             async with SYNC['lock']:
                 now = _st.time()
                 stale = (now - SYNC['claim_at']) > 20.0
-                is_conductor = (SYNC['claim_by'] is None or stale or SYNC['claim_by'] == my_id)
+                is_conductor = (
+                    SYNC['claim_by'] is None
+                    or stale
+                    or SYNC['claim_by'] == my_id
+                )
                 if is_conductor:
                     SYNC['claim_by'] = my_id
                     SYNC['claim_at'] = now
 
-            # ==================================================
-            # CONDUCTOR PATH — extract + publish + spawn drop-setter
-            # ==================================================
+            # ============================================================
+            # 5. CONDUCTOR: EXTRACT ONCE + PUBLISH SHARED STATE
+            # ============================================================
             if is_conductor:
                 msg = await message.channel.send(f"⏳ **FORB1D CONDUCTOR** // Extracting `{query}`...")
                 try:
                     import yt_dlp
+                    YTDL_OPTIONS = {
+                        'format': 'bestaudio/best',
+                        'noplaylist': True,
+                        'default_search': 'scsearch',
+                        'quiet': True,
+                        'no_warnings': True,
+                    }
+
                     def _extract():
-                        with yt_dlp.YoutubeDL({
-                            'format': 'bestaudio/best', 'noplaylist': True,
-                            'default_search': 'scsearch', 'quiet': True, 'no_warnings': True,
-                        }) as ydl:
+                        with yt_dlp.YoutubeDL(YTDL_OPTIONS) as ydl:
                             return ydl.extract_info(query, download=False)
+
                     info = await asyncio.to_thread(_extract)
                     if 'entries' in info:
-                        if not info['entries']: raise Exception("no results")
+                        if not info['entries']:
+                            raise Exception("no results")
                         info = info['entries'][0]
+
                     audio_url = info['url']
                     title = info.get('title', 'Unknown')
                     duration = info.get('duration', 0) or 0
@@ -685,22 +716,28 @@ class ForbidToken(discord.Client):
                         SYNC['epoch'] = new_epoch
                         SYNC['url'] = audio_url
                         SYNC['title'] = title
+                        SYNC['duration'] = duration
                         SYNC['drop_mono'] = drop_mono
                         SYNC['target_ch'] = sync_target_ch
                         SYNC['active'] = True
                         SYNC['claim_by'] = None
                         SYNC['play_event'] = new_event
 
-                    # The event setter — fires play_event at drop_mono
+                    # Event setter — fires at exact drop_mono
                     async def _dropsetter(ep, ev, dp):
                         while True:
                             r = dp - _st.monotonic()
-                            if r <= 0: break
-                            if r > 0.05: await asyncio.sleep(r - 0.02)
-                            elif r > 0.003: await asyncio.sleep(0.001)
-                            else: await asyncio.sleep(0)
+                            if r <= 0:
+                                break
+                            if r > 0.05:
+                                await asyncio.sleep(r - 0.02)
+                            elif r > 0.003:
+                                await asyncio.sleep(0.001)
+                            else:
+                                await asyncio.sleep(0)
                         if SYNC['epoch'] == ep and SYNC['active']:
                             ev.set()
+
                     asyncio.create_task(_dropsetter(new_epoch, new_event, drop_mono))
 
                     mins, secs = divmod(int(duration), 60)
@@ -709,7 +746,7 @@ class ForbidToken(discord.Client):
                         f"> 🎶 **Track:** `{title}`\n"
                         f"> ⏱️ `{mins}:{secs:02d}`\n"
                         f"> 🎯 **Drop in {DROP_LEAD:.0f}s** — all bots fire simultaneously\n"
-                        f"> 💎 `PHASE-LOCKED INFINITE LOOP`"
+                        f"> 🎚️ `BASS BOOST + STUDIO MASTER`"
                     ))
                 except Exception as e:
                     async with SYNC['lock']:
@@ -718,33 +755,36 @@ class ForbidToken(discord.Client):
                     await msg.edit(content=f"❌ **FORB1D** // Extraction failed: `{e}`")
                     return
 
-            # ==================================================
-            # NON-CONDUCTOR PATH — wait for state to publish
-            # ==================================================
+            # ============================================================
+            # 6. NON-CONDUCTOR: WAIT FOR SHARED STATE
+            # ============================================================
             else:
                 start_ep = SYNC['epoch']
                 deadline = _st.monotonic() + 25.0
                 while _st.monotonic() < deadline:
-                    if SYNC['active'] and SYNC['epoch'] > start_ep and SYNC['url'] and SYNC['play_event']:
+                    if (SYNC['active'] and SYNC['epoch'] > start_ep
+                            and SYNC['url'] and SYNC['play_event']):
                         break
                     await asyncio.sleep(0.05)
                 else:
-                    return   # conductor failed or took too long
+                    return
 
-            # ==================================================
-            # ALL BOTS — read shared state
-            # ==================================================
+            # ============================================================
+            # 7. ALL BOTS: READ SHARED STATE
+            # ============================================================
             audio_url = SYNC['url']
             drop_mono = SYNC['drop_mono']
             my_epoch = SYNC['epoch']
             play_event = SYNC['play_event']
             tgt_ch = SYNC['target_ch']
 
-            # Too late to join sync?
+            # Too late to join? (fired 0.5s before drop already passed)
             if drop_mono - _st.monotonic() < 0.5:
                 return
 
-            # -------- resolve VC for THIS bot --------
+            # ============================================================
+            # 8. RESOLVE VC FOR THIS BOT
+            # ============================================================
             vc = None
             if tgt_ch is not None:
                 ch = self.get_channel(int(tgt_ch))
@@ -754,21 +794,26 @@ class ForbidToken(discord.Client):
                             vc = existing
                             break
                     if not vc:
-                        # Stagger connections so 20 bots don't hammer Discord at once
+                        # Stagger connections (avoid handshake storm)
                         jitter = (my_id % 20) * 0.15
                         await asyncio.sleep(jitter)
-                        try:
-                            if isinstance(ch, discord.GroupChannel):
-                                vc = await asyncio.wait_for(ch.connect(), timeout=20.0)
-                            else:
-                                vc = await asyncio.wait_for(
-                                    ch.connect(self_mute=False, self_deaf=True), timeout=20.0
-                                )
-                            await asyncio.sleep(0.5)
-                            if not vc.is_connected():
+                        for attempt in range(3):
+                            try:
+                                if isinstance(ch, discord.GroupChannel):
+                                    vc = await asyncio.wait_for(ch.connect(), timeout=25.0)
+                                else:
+                                    vc = await asyncio.wait_for(
+                                        ch.connect(self_mute=False, self_deaf=True),
+                                        timeout=25.0,
+                                    )
+                                await asyncio.sleep(0.8)
+                                if vc and vc.is_connected():
+                                    break
                                 vc = None
-                        except Exception:
-                            vc = None
+                            except Exception:
+                                vc = None
+                                if attempt < 2:
+                                    await asyncio.sleep(2.0 * (attempt + 1))
             else:
                 for existing in list(self.voice_clients):
                     if existing.is_connected():
@@ -776,10 +821,31 @@ class ForbidToken(discord.Client):
                         break
 
             if not vc or not vc.is_connected():
-                return   # this bot can't play; conductor + other bots still do
+                return
 
-            # -------- pre-warm FFmpeg 1s before drop --------
-            import imageio_ffmpeg
+            # ============================================================
+            # 9. LATENCY COMPENSATION — fire earlier if this bot is slow
+            # ============================================================
+            try:
+                samples = []
+                for _ in range(3):
+                    t0 = _st.monotonic()
+                    await vc.ping()
+                    samples.append((_st.monotonic() - t0) * 500)  # RTT → one-way ms
+                    await asyncio.sleep(0.05)
+                samples.sort()
+                my_latency_ms = samples[len(samples) // 2]
+            except Exception:
+                my_latency_ms = 15.0
+
+            async with _G['_FORB1D_LATENCY_LOCK']:
+                _G['_FORB1D_LATENCY'][my_id] = my_latency_ms
+                max_latency = max(_G['_FORB1D_LATENCY'].values())
+                pre_fire_offset = (max_latency - my_latency_ms) / 1000.0  # ms → s
+
+            # ============================================================
+            # 10. BASS BOOST + STUDIO MASTER FILTER CHAIN
+            # ============================================================
             LOUD_FILTER = (
                 "-af "
                 "acompressor=threshold=-18dB:ratio=4:attack=5:release=100:makeup=2,"
@@ -797,6 +863,8 @@ class ForbidToken(discord.Client):
                 "-probesize 32 -analyzeduration 0"
             )
 
+            import imageio_ffmpeg
+
             def _make_src():
                 return discord.FFmpegOpusAudio(
                     audio_url,
@@ -806,13 +874,20 @@ class ForbidToken(discord.Client):
                     options=LOUD_FILTER,
                 )
 
-            target_prewarm = drop_mono - 1.0
+            # ============================================================
+            # 11. PRE-WARM FFmpeg 1s BEFORE DROP (pipe is buffered → instant fire)
+            # ============================================================
+            target_prewarm = drop_mono - 1.0 - pre_fire_offset
             while True:
                 r = target_prewarm - _st.monotonic()
-                if r <= 0: break
-                if r > 0.05: await asyncio.sleep(r - 0.02)
-                elif r > 0.003: await asyncio.sleep(0.001)
-                else: await asyncio.sleep(0)
+                if r <= 0:
+                    break
+                if r > 0.05:
+                    await asyncio.sleep(r - 0.02)
+                elif r > 0.003:
+                    await asyncio.sleep(0.001)
+                else:
+                    await asyncio.sleep(0)
 
             preloaded = None
             for _attempt in range(2):
@@ -821,41 +896,53 @@ class ForbidToken(discord.Client):
                     break
                 except Exception:
                     await asyncio.sleep(0.2)
+
             if preloaded is None:
                 return
 
-            self.song_active = True   # arm this bot (^unsong will flip this)
+            self.song_active = True
 
-            # -------- FIRE AT EXACT DROP TIME (event-loop tick precision) --------
+            # ============================================================
+            # 12. FIRE AT EXACT DROP TIME (with latency offset applied)
+            # ============================================================
+            adjusted_drop = drop_mono - pre_fire_offset
             try:
-                await asyncio.wait_for(play_event.wait(), timeout=max(0.5, drop_mono - _st.monotonic() + 1.0))
+                await asyncio.wait_for(
+                    play_event.wait(),
+                    timeout=max(0.5, adjusted_drop - _st.monotonic() + 1.5),
+                )
             except (asyncio.TimeoutError, Exception):
                 pass
 
             if not getattr(self, 'song_active', False) or SYNC['epoch'] != my_epoch:
-                return   # user fired ^unsong before drop
+                return
 
             try:
-                if vc.is_playing(): vc.stop()
+                if vc.is_playing():
+                    vc.stop()
                 vc.play(preloaded)
             except Exception:
                 return
 
-            # -------- infinite loop — pre-warm next track while current plays --------
-            while (
-                getattr(self, 'song_active', False)
-                and SYNC['epoch'] == my_epoch
-                and vc and vc.is_connected()
-            ):
-                if not vc.is_playing():
-                    try:
-                        nxt = await asyncio.to_thread(_make_src)
-                        vc.play(nxt)
-                    except Exception:
-                        await asyncio.sleep(2)
-                        continue
-                await asyncio.sleep(1)
-
+            # ============================================================
+            # 13. INFINITE LOOP — pre-warm next track while current plays
+            # ============================================================
+            try:
+                while (
+                    getattr(self, 'song_active', False)
+                    and SYNC['epoch'] == my_epoch
+                    and vc and vc.is_connected()
+                ):
+                    if not vc.is_playing():
+                        try:
+                            nxt = await asyncio.to_thread(_make_src)
+                            vc.play(nxt)
+                        except Exception:
+                            await asyncio.sleep(2)
+                            continue
+                    await asyncio.sleep(1)
+            except Exception:
+                pass
         elif command == "unsong":
             # Usage: ^unsong — stop any playback (song OR ) and leave VC
             self.song_active = False
