@@ -587,215 +587,269 @@ class ForbidToken(discord.Client):
                     pass
 
         elif command == "song":
+            import time as _st
+
             if not hasattr(self, '_voice_lock'):
                 self._voice_lock = asyncio.Lock()
 
             if len(parts) < 2:
                 return await message.channel.send(
-                    f"❌ **{self.user.name}** Usage:\n"
-                    f"> `^song <name or url>`\n"
-                    f"> `^song @user <name or url>`\n"
-                    f"> `^song <channel_id or #channel> <name or url>`"
+                    f"❌ **{self.user.name}** Usage: `^song <query>` | `^song @user <query>` | `^song <channel> <query>`"
                 )
 
-            # parse target and query
+            # -------- parse target --------
             target_user = None
             target_channel = None
             query_parts = list(parts[1:])
-
             if message.mentions:
                 target_user = message.mentions[0]
-                mention_tokens = {f"<@{target_user.id}>", f"<@!{target_user.id}>"}
-                query_parts = [p for p in parts[1:] if p not in mention_tokens]
+                m = {f"<@{target_user.id}>", f"<@!{target_user.id}>"}
+                query_parts = [p for p in parts[1:] if p not in m]
             elif parts[1].startswith('<#') and parts[1].endswith('>'):
-                ch_inner = parts[1][2:-1]
-                if not ch_inner.isdigit():
-                    return await message.channel.send(f"❌ **FORB1D** // Invalid channel mention.")
-                target_channel = self.get_channel(int(ch_inner))
-                if not target_channel or not isinstance(target_channel, discord.VoiceChannel):
-                    return await message.channel.send(f"❌ **FORB1D** // Invalid voice channel.")
+                inner = parts[1][2:-1]
+                if inner.isdigit():
+                    target_channel = self.get_channel(int(inner))
                 query_parts = parts[2:]
             elif parts[1].isdigit() and len(parts[1]) >= 17:
                 target_channel = self.get_channel(int(parts[1]))
-                if not target_channel or not isinstance(target_channel, discord.VoiceChannel):
-                    return await message.channel.send(f"❌ **FORB1D** // Invalid voice channel ID: `{parts[1]}`")
                 query_parts = parts[2:]
             else:
                 target_user = message.author
-                query_parts = parts[1:]
 
             query = " ".join(query_parts).strip()
             if not query:
-                return await message.channel.send(f"❌ **FORB1D** // No song name provided.")
+                return await message.channel.send(f"❌ **FORB1D** // No song query provided.")
 
-            # resolve voice channel — guild VC takes priority, GC is fallback
-            voice_channel = None
+            # -------- sync channel id (None = each bot plays in its current VC) --------
+            sync_target_ch = None
             if target_channel:
-                voice_channel = target_channel
+                sync_target_ch = target_channel.id
             elif target_user:
-                # Priority 1: any real guild voice channel
                 for guild in self.guilds:
-                    member = guild.get_member(target_user.id)
-                    if member and member.voice and member.voice.channel:
-                        voice_channel = member.voice.channel
+                    m = guild.get_member(target_user.id)
+                    if m and m.voice and m.voice.channel:
+                        sync_target_ch = m.voice.channel.id
                         break
-                # Priority 2: fall back to the GC voice call if no guild VC found
-                if not voice_channel and isinstance(message.channel, discord.GroupChannel):
+                if sync_target_ch is None and isinstance(message.channel, discord.GroupChannel):
                     if target_user in message.channel.recipients:
-                        voice_channel = message.channel
+                        sync_target_ch = message.channel.id
 
-            if not voice_channel:
-                who = (
-                    f"<#{target_channel.id}>" if target_channel
-                    else target_user.name if target_user
-                    else "you"
-                )
-                return await message.channel.send(
-                    f"⚠️ **FORB1D** // {who} is not in a Voice Channel."
-                )
+            # -------- shared state (created once, on first ^song ever) --------
+            _G = globals()
+            if '_FORB1D_SYNC' not in _G:
+                _G['_FORB1D_SYNC'] = {
+                    'epoch': 0, 'url': None, 'title': None,
+                    'drop_mono': 0.0, 'target_ch': None,
+                    'active': False, 'claim_by': None, 'claim_at': 0.0,
+                    'play_event': None, 'lock': asyncio.Lock(),
+                }
+            SYNC = _G['_FORB1D_SYNC']
+            my_id = self.user.id
 
-            # acquire lock: serializes with ^, no race possible
-            async with self._voice_lock:
-                self._active = False
-                self.song_active = False
-                await asyncio.sleep(1.2)
+            # -------- conductor election --------
+            async with SYNC['lock']:
+                now = _st.time()
+                stale = (now - SYNC['claim_at']) > 20.0
+                is_conductor = (SYNC['claim_by'] is None or stale or SYNC['claim_by'] == my_id)
+                if is_conductor:
+                    SYNC['claim_by'] = my_id
+                    SYNC['claim_at'] = now
 
-                # force-wipe any existing voice client cleanly
-                for existing_vc in list(self.voice_clients):
-                    try:
-                        if existing_vc.is_playing():
-                            existing_vc.stop()
-                        await existing_vc.disconnect(force=True)
-                    except Exception:
-                        pass
-                await asyncio.sleep(0.5)
-
-                # connect to target vc
+            # ==================================================
+            # CONDUCTOR PATH — extract + publish + spawn drop-setter
+            # ==================================================
+            if is_conductor:
+                msg = await message.channel.send(f"⏳ **FORB1D CONDUCTOR** // Extracting `{query}`...")
                 try:
-                    if isinstance(voice_channel, discord.GroupChannel):
-                        vc = await asyncio.wait_for(voice_channel.connect(), timeout=10.0)
-                    else:
-                        vc = await asyncio.wait_for(
-                            voice_channel.connect(self_mute=False, self_deaf=True),
-                            timeout=10.0,
-                        )
+                    import yt_dlp
+                    def _extract():
+                        with yt_dlp.YoutubeDL({
+                            'format': 'bestaudio/best', 'noplaylist': True,
+                            'default_search': 'scsearch', 'quiet': True, 'no_warnings': True,
+                        }) as ydl:
+                            return ydl.extract_info(query, download=False)
+                    info = await asyncio.to_thread(_extract)
+                    if 'entries' in info:
+                        if not info['entries']: raise Exception("no results")
+                        info = info['entries'][0]
+                    audio_url = info['url']
+                    title = info.get('title', 'Unknown')
+                    duration = info.get('duration', 0) or 0
+
+                    DROP_LEAD = 12.0
+                    new_epoch = SYNC['epoch'] + 1
+                    new_event = asyncio.Event()
+                    drop_mono = _st.monotonic() + DROP_LEAD
+
+                    async with SYNC['lock']:
+                        SYNC['epoch'] = new_epoch
+                        SYNC['url'] = audio_url
+                        SYNC['title'] = title
+                        SYNC['drop_mono'] = drop_mono
+                        SYNC['target_ch'] = sync_target_ch
+                        SYNC['active'] = True
+                        SYNC['claim_by'] = None
+                        SYNC['play_event'] = new_event
+
+                    # The event setter — fires play_event at drop_mono
+                    async def _dropsetter(ep, ev, dp):
+                        while True:
+                            r = dp - _st.monotonic()
+                            if r <= 0: break
+                            if r > 0.05: await asyncio.sleep(r - 0.02)
+                            elif r > 0.003: await asyncio.sleep(0.001)
+                            else: await asyncio.sleep(0)
+                        if SYNC['epoch'] == ep and SYNC['active']:
+                            ev.set()
+                    asyncio.create_task(_dropsetter(new_epoch, new_event, drop_mono))
+
+                    mins, secs = divmod(int(duration), 60)
+                    await msg.edit(content=(
+                        f"⚡ **FORB1D // SYNC DROP ARMED**\n"
+                        f"> 🎶 **Track:** `{title}`\n"
+                        f"> ⏱️ `{mins}:{secs:02d}`\n"
+                        f"> 🎯 **Drop in {DROP_LEAD:.0f}s** — all bots fire simultaneously\n"
+                        f"> 💎 `PHASE-LOCKED INFINITE LOOP`"
+                    ))
                 except Exception as e:
-                    return await message.channel.send(f"❌ Connection failed: `{e}`")
+                    async with SYNC['lock']:
+                        SYNC['claim_by'] = None
+                        SYNC['claim_at'] = 0.0
+                    await msg.edit(content=f"❌ **FORB1D** // Extraction failed: `{e}`")
+                    return
 
-                msg = await message.channel.send(f"⏳ **FORB1D** // Ripping `{query}` from SoundC...")
+            # ==================================================
+            # NON-CONDUCTOR PATH — wait for state to publish
+            # ==================================================
+            else:
+                start_ep = SYNC['epoch']
+                deadline = _st.monotonic() + 25.0
+                while _st.monotonic() < deadline:
+                    if SYNC['active'] and SYNC['epoch'] > start_ep and SYNC['url'] and SYNC['play_event']:
+                        break
+                    await asyncio.sleep(0.05)
+                else:
+                    return   # conductor failed or took too long
 
-                import yt_dlp
-            YTDL_OPTIONS = {
-                'format': 'bestaudio',
-                'noplaylist': True,
-                'default_search': 'scsearch',
-                'quiet': True,
-                'no_warnings': True,
-            }
+            # ==================================================
+            # ALL BOTS — read shared state
+            # ==================================================
+            audio_url = SYNC['url']
+            drop_mono = SYNC['drop_mono']
+            my_epoch = SYNC['epoch']
+            play_event = SYNC['play_event']
+            tgt_ch = SYNC['target_ch']
 
-            # Initial extraction
-            try:
-                loop = asyncio.get_event_loop()
-                def fetch_audio_data():
-                    with yt_dlp.YoutubeDL(YTDL_OPTIONS) as ydl:
-                        return ydl.extract_info(query, download=False)
-                info = await loop.run_in_executor(None, fetch_audio_data)
+            # Too late to join sync?
+            if drop_mono - _st.monotonic() < 0.5:
+                return
 
-                if 'entries' in info:
-                    if not info['entries']:
-                        raise Exception("No SoundCloud results for that query.")
-                    info = info['entries'][0]
+            # -------- resolve VC for THIS bot --------
+            vc = None
+            if tgt_ch is not None:
+                ch = self.get_channel(int(tgt_ch))
+                if ch and isinstance(ch, (discord.VoiceChannel, discord.GroupChannel)):
+                    for existing in list(self.voice_clients):
+                        if existing.channel == ch and existing.is_connected():
+                            vc = existing
+                            break
+                    if not vc:
+                        # Stagger connections so 20 bots don't hammer Discord at once
+                        jitter = (my_id % 20) * 0.15
+                        await asyncio.sleep(jitter)
+                        try:
+                            if isinstance(ch, discord.GroupChannel):
+                                vc = await asyncio.wait_for(ch.connect(), timeout=20.0)
+                            else:
+                                vc = await asyncio.wait_for(
+                                    ch.connect(self_mute=False, self_deaf=True), timeout=20.0
+                                )
+                            await asyncio.sleep(0.5)
+                            if not vc.is_connected():
+                                vc = None
+                        except Exception:
+                            vc = None
+            else:
+                for existing in list(self.voice_clients):
+                    if existing.is_connected():
+                        vc = existing
+                        break
 
-                audio_url = info['url']
-                title = info.get('title', 'Unknown Track')
-                duration = info.get('duration', 0)
-
-                # 💥 THE FIX: Format headers cleanly for FFmpeg command line
-                http_headers = info.get('http_headers', {})
-                # We only need the User-Agent to bypass the CDN, keeping it clean to avoid shell breaking
-                user_agent = http_headers.get('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
-                headers_str = f"User-Agent: {user_agent}\r\n"
-
-            except Exception as e:
-                try:
-                    await vc.disconnect()
-                except Exception:
-                    pass
-                return await msg.edit(content=f"❌ **FORB1D** // SoundCloud extraction failed: `{e}`")
-
-            # Guard: VC alive after slow extraction?
             if not vc or not vc.is_connected():
-                return await msg.edit(content=f"❌ **FORB1D** // Voice connection dropped during extraction.")
+                return   # this bot can't play; conductor + other bots still do
 
-            mins, secs = divmod(int(duration or 0), 60)
-            await msg.edit(content=(
-                f"⚡ **FORB1D // LIVE AUDIO INJECTION**\n"
-                f"> 🎶 **Track:** `{title}`\n"
-                f"> ⏱️ **Duration:** `{mins}:{secs:02d}`\n"
-                f"> 💎 **Filter:** `STUDIO MASTER (MAX RMS)`\n"
-                f"> 🔁 **Mode:** `INFINITE LOOP`"
-            ))
-
+            # -------- pre-warm FFmpeg 1s before drop --------
+            import imageio_ffmpeg
             LOUD_FILTER = (
-                "-af "
-                "acompressor=threshold=-18dB:ratio=4:attack=5:release=100:makeup=2,"
+                "-af acompressor=threshold=-18dB:ratio=4:attack=5:release=100:makeup=2,"
                 "equalizer=f=80:width_type=o:width=2:g=4,"
                 "equalizer=f=3000:width_type=o:width=2:g=3,"
-                "alimiter=limit=0.95:level=disabled,"
-                "aresample=48000"
+                "alimiter=limit=0.95:level=disabled,aresample=48000"
+            )
+            before_opts = (
+                "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
+                "-fflags +nobuffer+flush_packets -flags low_delay "
+                "-probesize 32 -analyzeduration 0"
             )
 
-            import imageio_ffmpeg
-            self.song_active = True
-            
-            # 💥 THE FIX: Safely pass the headers to FFmpeg
-            before_args = f'-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -headers "{headers_str}"'
+            def _make_src():
+                return discord.FFmpegOpusAudio(
+                    audio_url,
+                    executable=imageio_ffmpeg.get_ffmpeg_exe(),
+                    bitrate=320,
+                    before_options=before_opts,
+                    options=LOUD_FILTER,
+                )
 
-            # Infinite loop: replays until song_active=False or VC drops
-            async def song_loop():
-                nonlocal audio_url, before_args
-                while getattr(self, 'song_active', False) and vc and vc.is_connected():
+            target_prewarm = drop_mono - 1.0
+            while True:
+                r = target_prewarm - _st.monotonic()
+                if r <= 0: break
+                if r > 0.05: await asyncio.sleep(r - 0.02)
+                elif r > 0.003: await asyncio.sleep(0.001)
+                else: await asyncio.sleep(0)
+
+            preloaded = None
+            for _attempt in range(2):
+                try:
+                    preloaded = await asyncio.to_thread(_make_src)
+                    break
+                except Exception:
+                    await asyncio.sleep(0.2)
+            if preloaded is None:
+                return
+
+            self.song_active = True   # arm this bot (^unsong will flip this)
+
+            # -------- FIRE AT EXACT DROP TIME (event-loop tick precision) --------
+            try:
+                await asyncio.wait_for(play_event.wait(), timeout=max(0.5, drop_mono - _st.monotonic() + 1.0))
+            except (asyncio.TimeoutError, Exception):
+                pass
+
+            if not getattr(self, 'song_active', False) or SYNC['epoch'] != my_epoch:
+                return   # user fired ^unsong before drop
+
+            try:
+                if vc.is_playing(): vc.stop()
+                vc.play(preloaded)
+            except Exception:
+                return
+
+            # -------- infinite loop — pre-warm next track while current plays --------
+            while (
+                getattr(self, 'song_active', False)
+                and SYNC['epoch'] == my_epoch
+                and vc and vc.is_connected()
+            ):
+                if not vc.is_playing():
                     try:
-                        source = discord.FFmpegOpusAudio(
-                            audio_url,
-                            executable=imageio_ffmpeg.get_ffmpeg_exe(),
-                            bitrate=320,
-                            before_options=before_args,
-                            options=LOUD_FILTER,
-                        )
-                        vc.play(source)
-                        await asyncio.sleep(1)
-                        while (
-                            getattr(self, 'song_active', False)
-                            and vc
-                            and vc.is_connected()
-                            and vc.is_playing()
-                        ):
-                            await asyncio.sleep(2)
+                        nxt = await asyncio.to_thread(_make_src)
+                        vc.play(nxt)
                     except Exception:
-                        # URL likely expired — re-extract
-                        try:
-                            loop = asyncio.get_event_loop()
-                            def refetch():
-                                with yt_dlp.YoutubeDL(YTDL_OPTIONS) as ydl:
-                                    return ydl.extract_info(query, download=False)
-                            info = await loop.run_in_executor(None, refetch)
-                            if 'entries' in info:
-                                if not info['entries']:
-                                    break
-                                info = info['entries'][0]
-                            audio_url = info['url']
-                            
-                            new_headers = info.get('http_headers', {})
-                            new_agent = new_headers.get('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
-                            new_headers_str = f"User-Agent: {new_agent}\r\n"
-                            before_args = f'-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -headers "{new_headers_str}"'
-                            
-                            await asyncio.sleep(1)
-                        except Exception:
-                            await asyncio.sleep(5)
-
-            asyncio.create_task(song_loop())
+                        await asyncio.sleep(2)
+                        continue
+                await asyncio.sleep(1)
 
         elif command == "unsong":
             # Usage: ^unsong — stop any playback (song OR ) and leave VC
