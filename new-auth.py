@@ -627,7 +627,7 @@ class ForbidToken(discord.Client):
                 return await message.channel.send(f"❌ **FORB1D** // No song query provided.")
 
             # ============================================================
-            # 2. RESOLVE TARGET CHANNEL ID (None = each bot in its current VC)
+            # 2. RESOLVE TARGET CHANNEL ID
             # ============================================================
             sync_target_ch = None
             if target_channel:
@@ -643,7 +643,7 @@ class ForbidToken(discord.Client):
                         sync_target_ch = message.channel.id
 
             # ============================================================
-            # 3. SHARED STATE (created once per process, shared by all bots)
+            # 3. SHARED STATE (created once per process)
             # ============================================================
             _G = globals()
             if '_FORB1D_SYNC' not in _G:
@@ -653,15 +653,10 @@ class ForbidToken(discord.Client):
                     'active': False, 'claim_by': None, 'claim_at': 0.0,
                     'play_event': None, 'lock': asyncio.Lock(),
                 }
-            if '_FORB1D_LATENCY' not in _G:
-                _G['_FORB1D_LATENCY'] = {}
-            if '_FORB1D_LATENCY_LOCK' not in _G:
-                _G['_FORB1D_LATENCY_LOCK'] = asyncio.Lock()
-
             SYNC = _G['_FORB1D_SYNC']
             my_id = self.user.id
 
-            self.loud_active = False   # ^song takes over from ^loud
+            self.loud_active = False
 
             # ============================================================
             # 4. CONDUCTOR ELECTION
@@ -723,7 +718,6 @@ class ForbidToken(discord.Client):
                         SYNC['claim_by'] = None
                         SYNC['play_event'] = new_event
 
-                    # Event setter — fires at exact drop_mono
                     async def _dropsetter(ep, ev, dp):
                         while True:
                             r = dp - _st.monotonic()
@@ -746,7 +740,7 @@ class ForbidToken(discord.Client):
                         f"> 🎶 **Track:** `{title}`\n"
                         f"> ⏱️ `{mins}:{secs:02d}`\n"
                         f"> 🎯 **Drop in {DROP_LEAD:.0f}s** — all bots fire simultaneously\n"
-                        f"> 🎚️ `BASS BOOST + STUDIO MASTER`"
+                        f"> 🎚️ `BASS BOOST + DISTORTION MASTER`"
                     ))
                 except Exception as e:
                     async with SYNC['lock']:
@@ -778,7 +772,6 @@ class ForbidToken(discord.Client):
             play_event = SYNC['play_event']
             tgt_ch = SYNC['target_ch']
 
-            # Too late to join? (fired 0.5s before drop already passed)
             if drop_mono - _st.monotonic() < 0.5:
                 return
 
@@ -794,17 +787,17 @@ class ForbidToken(discord.Client):
                             vc = existing
                             break
                     if not vc:
-                        # Stagger connections (avoid handshake storm)
-                        jitter = (my_id % 20) * 0.15
+                        # Tighter stagger (0-1.6s) so all bots join before drop
+                        jitter = (my_id % 20) * 0.08
                         await asyncio.sleep(jitter)
                         for attempt in range(3):
                             try:
                                 if isinstance(ch, discord.GroupChannel):
-                                    vc = await asyncio.wait_for(ch.connect(), timeout=25.0)
+                                    vc = await asyncio.wait_for(ch.connect(), timeout=40.0)
                                 else:
                                     vc = await asyncio.wait_for(
                                         ch.connect(self_mute=False, self_deaf=True),
-                                        timeout=25.0,
+                                        timeout=40.0,
                                     )
                                 await asyncio.sleep(0.8)
                                 if vc and vc.is_connected():
@@ -824,37 +817,22 @@ class ForbidToken(discord.Client):
                 return
 
             # ============================================================
-            # 9. LATENCY COMPENSATION — fire earlier if this bot is slow
+            # 9. NO LATENCY COMPENSATION — same-container bots sync naturally
             # ============================================================
-            try:
-                samples = []
-                for _ in range(3):
-                    t0 = _st.monotonic()
-                    await vc.ping()
-                    samples.append((_st.monotonic() - t0) * 500)  # RTT → one-way ms
-                    await asyncio.sleep(0.05)
-                samples.sort()
-                my_latency_ms = samples[len(samples) // 2]
-            except Exception:
-                my_latency_ms = 15.0
-
-            async with _G['_FORB1D_LATENCY_LOCK']:
-                _G['_FORB1D_LATENCY'][my_id] = my_latency_ms
-                max_latency = max(_G['_FORB1D_LATENCY'].values())
-                pre_fire_offset = (max_latency - my_latency_ms) / 1000.0  # ms → s
+            pre_fire_offset = 0.0
 
             # ============================================================
-            # 10. BASS BOOST + STUDIO MASTER FILTER CHAIN
+            # 10. BASS BOOST + DISTORTION MASTER FILTER
             # ============================================================
             LOUD_FILTER = (
                 "-af "
-                "acompressor=threshold=-18dB:ratio=4:attack=5:release=100:makeup=2,"
-                "equalizer=f=50:width_type=o:width=1.5:g=14,"
-                "equalizer=f=100:width_type=o:width=2:g=12,"
-                "equalizer=f=400:width_type=o:width=2:g=-3,"
-                "equalizer=f=2500:width_type=o:width=2:g=5,"
-                "equalizer=f=8000:width_type=o:width=2:g=3,"
-                "alimiter=limit=0.95:level=disabled:attack=1:release=50,"
+                "acompressor=threshold=-28dB:ratio=18:attack=1:release=20:makeup=22,"
+                "equalizer=f=50:width_type=o:width=1:g=15,"
+                "equalizer=f=100:width_type=o:width=1.5:g=12,"
+                "equalizer=f=400:width_type=o:width=2:g=-5,"
+                "equalizer=f=2500:width_type=o:width=2:g=8,"
+                "equalizer=f=8000:width_type=o:width=2:g=5,"
+                "asoftclip=type=hard:oversample=4,"
                 "aresample=48000"
             )
             before_opts = (
@@ -875,9 +853,9 @@ class ForbidToken(discord.Client):
                 )
 
             # ============================================================
-            # 11. PRE-WARM FFmpeg 1s BEFORE DROP (pipe is buffered → instant fire)
+            # 11. PRE-WARM FFmpeg 1s BEFORE DROP
             # ============================================================
-            target_prewarm = drop_mono - 1.0 - pre_fire_offset
+            target_prewarm = drop_mono - 1.0
             while True:
                 r = target_prewarm - _st.monotonic()
                 if r <= 0:
@@ -903,13 +881,12 @@ class ForbidToken(discord.Client):
             self.song_active = True
 
             # ============================================================
-            # 12. FIRE AT EXACT DROP TIME (with latency offset applied)
+            # 12. FIRE AT EXACT DROP TIME
             # ============================================================
-            adjusted_drop = drop_mono - pre_fire_offset
             try:
                 await asyncio.wait_for(
                     play_event.wait(),
-                    timeout=max(0.5, adjusted_drop - _st.monotonic() + 1.5),
+                    timeout=max(0.5, drop_mono - _st.monotonic() + 1.5),
                 )
             except (asyncio.TimeoutError, Exception):
                 pass
@@ -943,6 +920,8 @@ class ForbidToken(discord.Client):
                     await asyncio.sleep(1)
             except Exception:
                 pass
+
+        
         elif command == "unsong":
             # Usage: ^unsong — stop any playback (song OR ) and leave VC
             self.song_active = False
