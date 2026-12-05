@@ -781,10 +781,15 @@ class ForbidToken(discord.Client):
             # -------- pre-warm FFmpeg 1s before drop --------
             import imageio_ffmpeg
             LOUD_FILTER = (
-                "-af acompressor=threshold=-18dB:ratio=4:attack=5:release=100:makeup=2,"
-                "equalizer=f=80:width_type=o:width=2:g=4,"
-                "equalizer=f=3000:width_type=o:width=2:g=3,"
-                "alimiter=limit=0.95:level=disabled,aresample=48000"
+                "-af "
+                "acompressor=threshold=-18dB:ratio=4:attack=5:release=100:makeup=2,"
+                "equalizer=f=50:width_type=o:width=1.5:g=14,"
+                "equalizer=f=100:width_type=o:width=2:g=12,"
+                "equalizer=f=400:width_type=o:width=2:g=-3,"
+                "equalizer=f=2500:width_type=o:width=2:g=5,"
+                "equalizer=f=8000:width_type=o:width=2:g=3,"
+                "alimiter=limit=0.95:level=disabled:attack=1:release=50,"
+                "aresample=48000"
             )
             before_opts = (
                 "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
