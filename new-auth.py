@@ -587,20 +587,30 @@ class ForbidToken(discord.Client):
                     pass
 
         elif command == "sgcncall" or command == "smartgcncall":
-            # Usage: ^sgcncall <text>
+            # Usage: ^sgcncall <text> OR ^sgcncall @bot <text>
             if len(parts) < 2:
-                return await message.channel.send(f"❌ **{self.user.name}** Usage: `{PREFIX}sgcncall <text>`")
+                return await message.channel.send(
+                    f"❌ **{self.user.name}** Usage: `{PREFIX}sgcncall <text>` or `{PREFIX}sgcncall @bot <text>`"
+                )
+
+            # Optional @bot lock: if bots are mentioned, ONLY those bots activate
+            if message.mentions and self.user not in message.mentions:
+                return
 
             content_after_cmd = message.content[len(PREFIX) + len(command):].strip()
+            for mention in message.mentions:
+                content_after_cmd = content_after_cmd.replace(f"<@{mention.id}>", "").replace(f"<@!{mention.id}>", "")
             custom_text = content_after_cmd[:100].strip()
 
             if not custom_text:
-                return await message.channel.send(f"❌ **{self.user.name}** Error: You must include text for Smart Global GCNC!")
+                return await message.channel.send(
+                    f"❌ **{self.user.name}** Error: You must include text for Smart Global GCNC!"
+                )
 
             import time as _t, json as _json, heapq as _hq, aiohttp as _aio
             from collections import deque as _deque
 
-            # Cleanly kill any previous sgcncall instance on this bot
+            # Cleanly stop any previous sgcncall instance on this bot
             old_st = getattr(self, "_sgcncall_state", None)
             if old_st and old_st["active"]:
                 old_st["active"] = False
@@ -610,11 +620,11 @@ class ForbidToken(discord.Client):
                 if old_st.get("owned_session") and not old_st["owned_session"].closed:
                     await old_st["owned_session"].close()
 
+            # Pre-serialize UTF-8 JSON bytes once (zero per-request encoding overhead)
             payload_bytes = _json.dumps({"name": custom_text}, ensure_ascii=False).encode("utf-8")
 
-            # Full-speed lazy socket pool (0 sockets if idle; full 24 keep-alive sockets when sniping)
-            worker_count = 16
-            RATE = 47.0  # Max safe ceiling right under Discord's 50 req/sec global cap
+            worker_count = 20
+            RATE = 47.0  # Headroom under Discord's 50 req/sec global limit
 
             existing_sess = getattr(self, "raw_session", None)
             if existing_sess is not None and not existing_sess.closed:
@@ -634,18 +644,18 @@ class ForbidToken(discord.Client):
             state = {
                 "active": True,
                 "target_name": custom_text,
-                "p0_queue": _deque(),      # Instant raw-gateway sniper queue (opponent edits + new GCs)
-                "p1_queue": _deque(),      # Fast 3s sweep queue (existing/missed GCs)
+                "p0_queue": _deque(),      # Instant raw-gateway queue: opponent edits + brand-new GCs
+                "p1_queue": _deque(),      # Fast 1.5s sweep queue: existing & newly joined GCs
                 "p0_set": set(),
                 "p1_set": set(),
-                "in_flight": set(),        # Strictly 1 PATCH per GC at a time (no self-429s)
-                "dirty": set(),            # Opponent edited again while our PATCH was on the wire
-                "last_seen": {},           # Live name from raw gateway (fixes stale-cache skips)
+                "in_flight": set(),        # Strictly 1 PATCH per GC on the wire at a time
+                "dirty": set(),            # Opponent edited again while our PATCH was in-flight
+                "last_seen": {},           # Live name from raw gateway (avoids stale cache skips)
                 "retry_heap": [],          # (ready_monotonic_ts, priority, gc_id)
-                "gc_reset_at": {},         # gc_id -> exact bucket unlock time from X-RateLimit-Reset-After
-                "gc_429_streak": {},       # gc_id -> consecutive 429s (auto-tunes pre-fire lead)
-                "dead_gcs": {},            # gc_id -> unblock_ts (prevents 403/404 invalid-request bans)
-                "one_way": 0.035,          # Live EWMA one-way latency (auto-measured every response)
+                "gc_reset_at": {},         # gc_id -> exact bucket unlock time
+                "gc_429_streak": {},       # gc_id -> consecutive 429s (auto-calibrates RTT pre-fire)
+                "dead_gcs": {},            # gc_id -> unblock_ts (blocks 403/404 invalid-request loops)
+                "one_way": 0.030,          # Live EWMA one-way latency (auto-measured per response)
                 "sched_wake": asyncio.Event(),
                 "work_ready": asyncio.Event(),
                 "global_pause_until": 0.0,
@@ -656,7 +666,7 @@ class ForbidToken(discord.Client):
             }
             self._sgcncall_state = state
 
-            # Zero-lag raw-gateway hook (fires BEFORE discord.py builds channel objects)
+            # Self-contained raw-gateway hook (fires before discord.py builds channel objects)
             if not getattr(self, "_sgcncall_hooked", False):
                 _orig_dispatch = self.dispatch
 
@@ -669,9 +679,7 @@ class ForbidToken(discord.Client):
 
                         gc_id = None
                         live_name = None
-                        rec_ids = None
 
-                        # Fast path: raw gateway frame (0ms object overhead)
                         if event == "socket_response" and args:
                             raw = args[0]
                             if not isinstance(raw, dict):
@@ -684,20 +692,18 @@ class ForbidToken(discord.Client):
                                 return
                             gc_id = int(d["id"])
                             if t_ev == "CHANNEL_DELETE":
-                                if len(st["dead_gcs"]) < 2500:
+                                if len(st["dead_gcs"]) < 3000:
                                     st["dead_gcs"][gc_id] = _t.monotonic() + 300.0
                                 st["last_seen"].pop(gc_id, None)
                                 return
+                            if t_ev == "CHANNEL_UPDATE" and "name" not in d:
+                                return
                             live_name = d.get("name") or ""
-                            recs = d.get("recipients")
-                            if recs:
-                                rec_ids = {int(r["id"]) for r in recs if isinstance(r, dict) and "id" in r}
 
-                        # Fallback path: standard discord.py events
                         elif event == "private_channel_delete" and args:
                             ch = args[0]
                             if isinstance(ch, discord.GroupChannel):
-                                if len(st["dead_gcs"]) < 2500:
+                                if len(st["dead_gcs"]) < 3000:
                                     st["dead_gcs"][ch.id] = _t.monotonic() + 300.0
                                 st["last_seen"].pop(ch.id, None)
                             return
@@ -707,22 +713,22 @@ class ForbidToken(discord.Client):
                                 return
                             gc_id = ch.id
                             live_name = ch.name or ""
-                            rec_ids = {u.id for u in getattr(ch, "recipients", [])}
                         elif event == "private_channel_update" and len(args) >= 2:
-                            ch = args[1]
-                            if not isinstance(ch, discord.GroupChannel):
+                            before, after = args[0], args[1]
+                            if not isinstance(after, discord.GroupChannel):
                                 return
-                            gc_id = ch.id
-                            live_name = ch.name or ""
-                            rec_ids = {u.id for u in getattr(ch, "recipients", [])}
+                            if getattr(before, "name", None) == getattr(after, "name", None):
+                                return
+                            gc_id = after.id
+                            live_name = after.name or ""
                         else:
                             return
 
-                        if len(st["last_seen"]) > 8000:
+                        if len(st["last_seen"]) > 10000:
                             st["last_seen"].clear()
                         st["last_seen"][gc_id] = live_name
 
-                        # Already our name — zero wasted requests
+                        # Ignore our own name (zero self-loops, zero wasted requests)
                         if live_name == st["target_name"]:
                             return
 
@@ -730,6 +736,7 @@ class ForbidToken(discord.Client):
                         if now < st["dead_gcs"].get(gc_id, 0):
                             return
 
+                        # If our PATCH is currently in-flight on this GC, queue an immediate follow-up
                         if gc_id in st["in_flight"]:
                             st["dirty"].add(gc_id)
                             return
@@ -737,29 +744,16 @@ class ForbidToken(discord.Client):
                         if gc_id in st["p0_set"]:
                             return
 
-                        # Solo bot = rank 0 (0ms fire); multi-bot only staggers if sharing THIS exact GC
-                        s_ids = set(globals().get("ACTIVE_SWARM") or [])
-                        if len(s_ids) > 1 and rec_ids:
-                            local_bots = sorted((rec_ids & s_ids) | {self.user.id})
-                            rank = local_bots.index(self.user.id)
-                        else:
-                            rank = 0
-
-                        if rank == 0:
-                            reset_at = st["gc_reset_at"].get(gc_id, 0.0)
-                            fire_at = reset_at - st["one_way"]
-                            if fire_at <= now:
-                                st["p0_set"].add(gc_id)
-                                st["p0_queue"].append(gc_id)
-                                st["work_ready"].set()
-                            elif len(st["retry_heap"]) < 5000:
-                                st["p0_set"].add(gc_id)
-                                _hq.heappush(st["retry_heap"], (fire_at, 0, gc_id))
-                                st["sched_wake"].set()
-                        elif len(st["retry_heap"]) < 5000:
-                            delay = 0.45 + (rank - 1) * 0.30
+                        # Full ownership: whichever bot runs sgcncall guards 100% of its GCs immediately
+                        reset_at = st["gc_reset_at"].get(gc_id, 0.0)
+                        fire_at = reset_at - st["one_way"]
+                        if fire_at <= now:
                             st["p0_set"].add(gc_id)
-                            _hq.heappush(st["retry_heap"], (now + delay, 0, gc_id))
+                            st["p0_queue"].append(gc_id)
+                            st["work_ready"].set()
+                        elif len(st["retry_heap"]) < 6000:
+                            st["p0_set"].add(gc_id)
+                            _hq.heappush(st["retry_heap"], (fire_at, 0, gc_id))
                             st["sched_wake"].set()
                     except Exception:
                         pass
@@ -767,11 +761,11 @@ class ForbidToken(discord.Client):
                 self.dispatch = _sgcncall_dispatch
                 self._sgcncall_hooked = True
 
-            # Exact-sleep bucket: 47 req/sec total, always reserves 9 instant tokens for live P0 snipes
+            # Exact-sleep token bucket (47 req/sec total, always reserves 8 instant tokens for P0 snipes)
             bucket = {"tokens": RATE, "last": _t.monotonic()}
 
             async def acquire_token(prio):
-                min_needed = 1.0 if prio == 0 else 10.0
+                min_needed = 1.0 if prio == 0 else 9.0
                 while state["active"]:
                     now = _t.monotonic()
                     if now < state["global_pause_until"]:
@@ -790,7 +784,7 @@ class ForbidToken(discord.Client):
             ultra_headers["Content-Type"] = "application/json"
             local_patch = session.patch
 
-            # Pre-warm 4 parallel TLS connections & measure real one-way RTT immediately
+            # Pre-warm 4 TLS sockets & calibrate live one-way latency immediately
             async def warm_sockets():
                 async def _ping():
                     try:
@@ -798,12 +792,11 @@ class ForbidToken(discord.Client):
                         async with session.get("https://discord.com/api/v9/gateway") as r:
                             await r.read()
                         rtt = _t.monotonic() - t0
-                        state["one_way"] = max(0.012, min(0.14, rtt * 0.45))
+                        state["one_way"] = max(0.010, min(0.14, rtt * 0.45))
                     except Exception:
                         pass
                 await asyncio.gather(*(_ping() for _ in range(4)), return_exceptions=True)
 
-            # High-precision timer scheduler (zero CPU spin when idle)
             async def retry_scheduler():
                 try:
                     while state["active"]:
@@ -838,8 +831,7 @@ class ForbidToken(discord.Client):
                 except asyncio.CancelledError:
                     return
 
-            # 16 Concurrent Mirror Workers with RTT Pre-Fire
-            async def mirror_worker():
+            async def sniper_worker():
                 try:
                     while state["active"]:
                         if state["p0_queue"]:
@@ -855,7 +847,6 @@ class ForbidToken(discord.Client):
                             await state["work_ready"].wait()
                             continue
 
-                        # Use raw-gateway last_seen for P0 (never stale); fallback to cache for P1
                         seen_name = state["last_seen"].get(gc_id)
                         if seen_name == state["target_name"]:
                             continue
@@ -868,12 +859,12 @@ class ForbidToken(discord.Client):
                         if now < state["dead_gcs"].get(gc_id, 0):
                             continue
 
-                        # RTT-compensated pre-fire: launch one_way seconds BEFORE bucket unlocks
+                        # RTT-compensated pre-fire: launch one_way seconds before bucket unlock
                         reset_at = state["gc_reset_at"].get(gc_id, 0.0)
                         fire_at = reset_at - state["one_way"]
                         if fire_at > now:
                             target_set = state["p0_set"] if prio == 0 else state["p1_set"]
-                            if gc_id not in target_set and len(state["retry_heap"]) < 5000:
+                            if gc_id not in target_set and len(state["retry_heap"]) < 6000:
                                 target_set.add(gc_id)
                                 _hq.heappush(state["retry_heap"], (fire_at, prio, gc_id))
                                 state["sched_wake"].set()
@@ -893,13 +884,13 @@ class ForbidToken(discord.Client):
                             async with local_patch(url, data=payload_bytes, headers=ultra_headers) as resp:
                                 status = resp.status
                                 rtt = _t.monotonic() - req_t0
-                                state["one_way"] = max(0.012, min(0.14, state["one_way"] * 0.7 + (rtt * 0.45) * 0.3))
+                                state["one_way"] = max(0.010, min(0.14, state["one_way"] * 0.7 + (rtt * 0.45) * 0.3))
 
                                 rem = resp.headers.get("X-RateLimit-Remaining")
                                 reset_hdr = resp.headers.get("X-RateLimit-Reset-After")
                                 if rem == "0" and reset_hdr:
                                     try:
-                                        if len(state["gc_reset_at"]) < 4000:
+                                        if len(state["gc_reset_at"]) < 5000:
                                             state["gc_reset_at"][gc_id] = _t.monotonic() + float(reset_hdr)
                                     except ValueError:
                                         pass
@@ -919,8 +910,10 @@ class ForbidToken(discord.Client):
                                         retry_after = float(resp.headers.get("Retry-After", 1.0))
                                         is_global = resp.headers.get("X-RateLimit-Global") == "true"
 
+                                    scope = resp.headers.get("X-RateLimit-Scope", "")
                                     now_resp = _t.monotonic()
-                                    if is_global:
+
+                                    if is_global or scope == "global":
                                         state["global_pause_until"] = max(
                                             state["global_pause_until"], now_resp + retry_after + 0.03
                                         )
@@ -928,30 +921,32 @@ class ForbidToken(discord.Client):
                                     else:
                                         streak = state["gc_429_streak"].get(gc_id, 0) + 1
                                         state["gc_429_streak"][gc_id] = streak
-                                        # Pre-fire on 1st 429 to steal the unlock slot; auto-pad if too early
+                                        # Pre-fire on 1st hit to claim unlock slot; auto-pad if early to avoid 429 chains
                                         if streak == 1:
                                             lead = min(state["one_way"] * 0.65, retry_after * 0.30)
                                             resume_at = now_resp + max(0.01, retry_after - lead)
                                         else:
                                             resume_at = now_resp + retry_after + min(0.05 * streak, 0.30)
-                                        if len(state["gc_reset_at"]) < 4000:
+                                        if len(state["gc_reset_at"]) < 5000:
                                             state["gc_reset_at"][gc_id] = now_resp + retry_after
 
                                     target_set = state["p0_set"] if prio == 0 else state["p1_set"]
-                                    if gc_id not in target_set and len(state["retry_heap"]) < 5000:
+                                    if gc_id not in target_set and len(state["retry_heap"]) < 6000:
                                         target_set.add(gc_id)
                                         _hq.heappush(state["retry_heap"], (resume_at, prio, gc_id))
                                         state["sched_wake"].set()
                                 elif status == 401:
+                                    # Invalid token — halt immediately to protect account
                                     state["active"] = False
                                     break
                                 elif status in (403, 404):
-                                    if len(state["dead_gcs"]) < 2500:
+                                    # Kicked or deleted GC — blacklist for 5 min to prevent Cloudflare ban
+                                    if len(state["dead_gcs"]) < 3000:
                                         state["dead_gcs"][gc_id] = _t.monotonic() + 300.0
                         except asyncio.CancelledError:
                             raise
                         except Exception:
-                            if gc_id not in state["p1_set"] and len(state["retry_heap"]) < 5000:
+                            if gc_id not in state["p1_set"] and len(state["retry_heap"]) < 6000:
                                 state["p1_set"].add(gc_id)
                                 _hq.heappush(state["retry_heap"], (_t.monotonic() + 1.0, 1, gc_id))
                                 state["sched_wake"].set()
@@ -970,23 +965,22 @@ class ForbidToken(discord.Client):
                                         state["p0_set"].add(gc_id)
                                         state["p0_queue"].appendleft(gc_id)
                                         state["work_ready"].set()
-                                    elif len(state["retry_heap"]) < 5000:
+                                    elif len(state["retry_heap"]) < 6000:
                                         state["p0_set"].add(gc_id)
                                         _hq.heappush(state["retry_heap"], (next_fire, 0, gc_id))
                                         state["sched_wake"].set()
                 except asyncio.CancelledError:
                     return
 
-            # Fast 3-second sweeper (catches existing/missed GCs rapidly without blocking the loop)
+            # Fast 1.5s background sweeper (catches existing & newly added GCs continuously)
             async def fast_sweeper():
                 try:
                     while state["active"]:
                         now = _t.monotonic()
                         state["dead_gcs"] = {k: v for k, v in state["dead_gcs"].items() if v > now}
                         state["gc_reset_at"] = {k: v for k, v in state["gc_reset_at"].items() if v > now}
-                        if len(state["gc_429_streak"]) > 2000:
+                        if len(state["gc_429_streak"]) > 2500:
                             state["gc_429_streak"].clear()
-                        s_ids = set(globals().get("ACTIVE_SWARM") or [])
 
                         queued_now = 0
                         for idx, ch in enumerate(list(self.private_channels)):
@@ -994,7 +988,7 @@ class ForbidToken(discord.Client):
                                 await asyncio.sleep(0)
                             if not state["active"]:
                                 return
-                            if len(state["p1_queue"]) >= 5000:
+                            if len(state["p1_queue"]) >= 6000:
                                 break
                             if not isinstance(ch, discord.GroupChannel):
                                 continue
@@ -1007,14 +1001,6 @@ class ForbidToken(discord.Client):
                             if now < state["dead_gcs"].get(gc_id, 0):
                                 continue
 
-                            if len(s_ids) > 1:
-                                local_bots = sorted(
-                                    {u.id for u in getattr(ch, "recipients", []) if u.id in s_ids}
-                                    | {self.user.id}
-                                )
-                                if local_bots.index(self.user.id) != 0:
-                                    continue
-
                             state["p1_set"].add(gc_id)
                             state["p1_queue"].append(gc_id)
                             queued_now += 1
@@ -1022,7 +1008,7 @@ class ForbidToken(discord.Client):
                         if queued_now:
                             state["work_ready"].set()
 
-                        await asyncio.sleep(3.0)
+                        await asyncio.sleep(1.5)
                 except asyncio.CancelledError:
                     return
 
@@ -1032,20 +1018,16 @@ class ForbidToken(discord.Client):
                 state["tasks"].append(asyncio.create_task(mirror_worker(), name=f"sgcncall_{self.user.id}_w{i}"))
             state["tasks"].append(asyncio.create_task(fast_sweeper(), name=f"sgcncall_{self.user.id}_sweep"))
 
-            current_swarm_size = max(1, len(ACTIVE_SWARM))
-            try:
-                my_math_id = ACTIVE_SWARM.index(self.user.id)
-            except ValueError:
-                my_math_id = 0
-            await asyncio.sleep((0.2 / current_swarm_size) * my_math_id)
-
             total_gcs = sum(1 for ch in list(self.private_channels) if isinstance(ch, discord.GroupChannel))
             await message.channel.send(
-                f"⚡ FORB1D🔥 **{self.user.name}** armed RAW-GATEWAY SNIPER GCNC: `{custom_text}` across `{total_gcs}` GCs (16x workers + RTT pre-fire)."
+                f"⚡ FORB1D🔥 **{self.user.name}** armed Smart Global GCNC: `{custom_text}` across ALL `{total_gcs}` GCs (20x workers + RTT pre-fire)."
             )
 
         elif command == "unsgcncall" or command == "unsmartgcncall":
-            # Usage: ^unsgcncall
+            # Usage: ^unsgcncall OR ^unsgcncall @bot
+            if message.mentions and self.user not in message.mentions:
+                return
+
             killed = False
             sniped = 0
             swept = 0
@@ -1079,16 +1061,9 @@ class ForbidToken(discord.Client):
                     task.cancel()
                     killed = True
 
-            current_swarm_size = max(1, len(ACTIVE_SWARM))
-            try:
-                my_math_id = ACTIVE_SWARM.index(self.user.id)
-            except ValueError:
-                my_math_id = 0
-            await asyncio.sleep((0.2 / current_swarm_size) * my_math_id)
-
             if killed:
                 await message.channel.send(
-                    f"🛑 FORB1D🔥 **{self.user.name}** disarmed RAW-GATEWAY SNIPER GCNC (`{sniped}` sniped, `{swept}` swept)."
+                    f"🛑 FORB1D🔥 **{self.user.name}** disarmed Smart Global GCNC (`{sniped}` sniped, `{swept}` swept)."
                 )
             else:
                 await message.channel.send(f"⚠️ **{self.user.name}** has no active Smart Global GCNC running.")
