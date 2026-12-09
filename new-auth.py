@@ -1631,89 +1631,102 @@ class ForbidToken(discord.Client):
                 await message.channel.send(f"⚠️ **{self.user.name}** found no active CMS loops running.")
 
         elif command in ["customgcnc", "cgcnc"]:
-            # Usage: ^cgcnc <text> <delay>
             if len(parts) < 3:
                 await asyncio.sleep(random.uniform(0.1, 0.5))
                 return await message.channel.send(f"❌ **{self.user.name}** Usage: `{PREFIX}cgcnc <text> <delay>`")
 
-            # 1. Security Check: Only run this if we are actually in a Group Chat
             if not isinstance(message.channel, discord.GroupChannel):
                 await asyncio.sleep(random.uniform(0.1, 0.5))
                 return await message.channel.send(f"❌ FORB1D🔥 Error: **{self.user.name}** - This command only works in Group Chats.")
 
             try:
-                # Extract text and delay
                 base_name = " ".join(parts[1:-1])
-                delay = float(parts[-1])
-                
-                # 🛑 Max limit safety check (GC names cap at 100 chars)
-                # We reserve 10-15 bytes for the " - [emoji]" suffix since rare symbols are heavy
+                delay = max(float(parts[-1]), 2.5)  # 🛑 Hard floor to prevent instant anti-abuse lock
+
                 if len(base_name) > 85:
                     base_name = base_name[:85]
 
-                # 🌌 THE ULTIMATE GLITCH POOL: 40+ aggressive, rare, and chaotic symbols
+                # 🛑 Kill any existing cgcnc loop on this GC so tasks never stack
+                task_name = f"cgcnc_{message.channel.id}"
+                for t in asyncio.all_tasks():
+                    if t.get_name() == task_name and not t.done():
+                        t.cancel()
+
                 emojis = [
-                    "☣️", "☢️", "⚠️", "🛑", "⛔", "🚫", "💢", "🩸", 
-                    "🪓", "🔪", "🗡️", "⚔️", "💣", "🧨", "🔫", "🏴‍☠️", 
-                    "👻", "👽", "👾", "🤖", "👺", "👹", "👁️", "🧠", 
-                    "🕸️", "🕷️", "🦂", "🐍", "🌑", "🌪️", "☄️", "💥", 
+                    "☣️", "☢️", "⚠️", "🛑", "⛔", "🚫", "💢", "🩸",
+                    "🪓", "🔪", "🗡️", "⚔️", "💣", "🧨", "🔫", "🏴‍☠️",
+                    "👻", "👽", "👾", "🤖", "👺", "👹", "👁️", "🧠",
+                    "🕸️", "🕷️", "🦂", "🐍", "🌑", "🌪️", "☄️", "💥",
                     "🧿", "🔮", "🎭", "🃏", "🎲", "🎯", "🔌", "⚙️", "⛓️"
                 ]
 
                 async def cgcnc_loop():
                     current_swarm_size = max(1, len(ACTIVE_SWARM))
-                    
                     try:
                         my_math_id = ACTIVE_SWARM.index(self.user.id)
                     except ValueError:
                         my_math_id = 0
-                        
-                    # Stagger the swarm natively
-                    micro_stagger = my_math_id * (delay / current_swarm_size)
-                    await asyncio.sleep(micro_stagger)
-                    
-                    # Fetch random module safely to avoid scope traps
-                    _g_random = globals().get('random')
-                    
-                    while True:
-                        try:
-                            # 200 IQ Bypass: Pick a totally different rare emoji every cycle
-                            chosen_emoji = _g_random.choice(emojis)
-                            current_name = f"{base_name} - {chosen_emoji}"
-                            
-                            await message.channel.edit(name=current_name)
-                            await asyncio.sleep(delay) 
-                            
-                        except discord.HTTPException as e:
-                            if e.status == 429:
-                                wait = float(e.response.headers.get("Retry-After", 1.0))
-                                await asyncio.sleep(wait + 0.05)
-                            else:
-                                await asyncio.sleep(0.5)
 
-                task = asyncio.create_task(cgcnc_loop(), name=f"cgcnc_{message.channel.id}")
-                
-                if message.channel.id not in gcnc_tasks:
-                    gcnc_tasks[message.channel.id] = []
-                gcnc_tasks[message.channel.id].append(task)
-                
-                await message.channel.send(f"✅ FORB1D🔥 **{self.user.name}** CUSTOM GCNC ENGAGED. Delay: `{delay}s` | Text: `{base_name} - [Glitch]`")
-            
+                    # Scale effective delay by swarm size so 1 IP doesn't flood 1 GC
+                    effective_delay = max(delay, delay * (current_swarm_size * 0.5))
+                    micro_stagger = my_math_id * (effective_delay / current_swarm_size)
+                    await asyncio.sleep(micro_stagger + random.uniform(0.1, 0.8))
+
+                    consecutive_429s = 0
+                    last_emoji = None
+
+                    try:
+                        while True:
+                            try:
+                                # Never pick the same emoji twice in a row (avoids no-op edits)
+                                chosen_emoji = random.choice([e for e in emojis if e != last_emoji])
+                                last_emoji = chosen_emoji
+                                current_name = f"{base_name} - {chosen_emoji}"
+
+                                await message.channel.edit(name=current_name)
+                                consecutive_429s = 0
+
+                                # Humanized jitter so the interval isn't a robotic metronome
+                                await asyncio.sleep(effective_delay + random.uniform(0.4, 1.8))
+
+                            except discord.HTTPException as e:
+                                if e.status == 429:
+                                    consecutive_429s += 1
+                                    wait = float(e.response.headers.get("Retry-After", 2.0))
+                                    # Exponential padding on repeated 429s
+                                    backoff = wait + random.uniform(1.5, 3.5) * consecutive_429s
+                                    await asyncio.sleep(backoff)
+                                elif e.status in (401, 403, 404):
+                                    # Kicked from GC or invalid session — STOP immediately
+                                    break
+                                else:
+                                    await asyncio.sleep(random.uniform(2.0, 4.0))
+                    except asyncio.CancelledError:
+                        return
+
+                task = asyncio.create_task(cgcnc_loop(), name=task_name)
+                gcnc_tasks[message.channel.id] = [task]
+
+                await message.channel.send(
+                    f"✅ FORB1D🔥 **{self.user.name}** CUSTOM GCNC ENGAGED. Delay: `{delay}s` | Text: `{base_name} - [Glitch]`"
+                )
+
             except ValueError:
-                await message.channel.send(f"❌ **{self.user.name}** Error: Delay must be a number (e.g. 1.5).")
+                await message.channel.send(f"❌ **{self.user.name}** Error: Delay must be a number (e.g. 2.5).")
             except Exception as e:
                 await message.channel.send(f"❌ **{self.user.name}** Command Error: {e}")
 
         elif command in ["uncustomgcnc", "uncgcnc"]:
             killed = False
+            task_name = f"cgcnc_{message.channel.id}"
             for task in asyncio.all_tasks():
-                if task.get_name() == f"cgcnc_{message.channel.id}":
+                if task.get_name() == task_name and not task.done():
                     task.cancel()
                     killed = True
-            
-            jitter = random.uniform(0.1, 0.6)
-            await asyncio.sleep(jitter)
-            
+            gcnc_tasks.pop(message.channel.id, None)
+
+            await asyncio.sleep(random.uniform(0.1, 0.6))
+
             if killed:
                 await message.channel.send(f"🛑 FORB1D🔥 **{self.user.name}** terminated Custom GC Flasher here.")
             else:
