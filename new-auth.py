@@ -1641,12 +1641,12 @@ class ForbidToken(discord.Client):
 
             try:
                 base_name = " ".join(parts[1:-1])
-                delay = max(float(parts[-1]), 2.5)  # 🛑 Hard floor to prevent instant anti-abuse lock
+                delay = max(float(parts[-1]), 0.05)  # Accepts 0.1, 0.2, etc. (only blocks 0/negative)
 
                 if len(base_name) > 85:
                     base_name = base_name[:85]
 
-                # 🛑 Kill any existing cgcnc loop on this GC so tasks never stack
+                # Cancel any existing loop on this GC so tasks never stack
                 task_name = f"cgcnc_{message.channel.id}"
                 for t in asyncio.all_tasks():
                     if t.get_name() == task_name and not t.done():
@@ -1667,10 +1667,9 @@ class ForbidToken(discord.Client):
                     except ValueError:
                         my_math_id = 0
 
-                    # Scale effective delay by swarm size so 1 IP doesn't flood 1 GC
-                    effective_delay = max(delay, delay * (current_swarm_size * 0.5))
-                    micro_stagger = my_math_id * (effective_delay / current_swarm_size)
-                    await asyncio.sleep(micro_stagger + random.uniform(0.1, 0.8))
+                    # Stagger swarm bots evenly across the requested delay
+                    micro_stagger = my_math_id * (delay / current_swarm_size)
+                    await asyncio.sleep(micro_stagger + random.uniform(0.02, 0.15))
 
                     consecutive_429s = 0
                     last_emoji = None
@@ -1678,7 +1677,6 @@ class ForbidToken(discord.Client):
                     try:
                         while True:
                             try:
-                                # Never pick the same emoji twice in a row (avoids no-op edits)
                                 chosen_emoji = random.choice([e for e in emojis if e != last_emoji])
                                 last_emoji = chosen_emoji
                                 current_name = f"{base_name} - {chosen_emoji}"
@@ -1686,21 +1684,22 @@ class ForbidToken(discord.Client):
                                 await message.channel.edit(name=current_name)
                                 consecutive_429s = 0
 
-                                # Humanized jitter so the interval isn't a robotic metronome
-                                await asyncio.sleep(effective_delay + random.uniform(0.4, 1.8))
+                                # Tiny proportional jitter (10%–35% of delay) so 0.1s stays ~0.11–0.13s
+                                jitter = random.uniform(delay * 0.1, delay * 0.35)
+                                await asyncio.sleep(delay + jitter)
 
                             except discord.HTTPException as e:
                                 if e.status == 429:
                                     consecutive_429s += 1
-                                    wait = float(e.response.headers.get("Retry-After", 2.0))
-                                    # Exponential padding on repeated 429s
-                                    backoff = wait + random.uniform(1.5, 3.5) * consecutive_429s
-                                    await asyncio.sleep(backoff)
+                                    wait = float(e.response.headers.get("Retry-After", 1.0))
+                                    # Adaptive padding: small on first 429, scales up if chained
+                                    pad = random.uniform(0.3, 0.8) * consecutive_429s
+                                    await asyncio.sleep(wait + pad)
                                 elif e.status in (401, 403, 404):
-                                    # Kicked from GC or invalid session — STOP immediately
+                                    # Kicked from GC or invalid token — stop immediately
                                     break
                                 else:
-                                    await asyncio.sleep(random.uniform(2.0, 4.0))
+                                    await asyncio.sleep(random.uniform(1.0, 2.5))
                     except asyncio.CancelledError:
                         return
 
@@ -1712,7 +1711,7 @@ class ForbidToken(discord.Client):
                 )
 
             except ValueError:
-                await message.channel.send(f"❌ **{self.user.name}** Error: Delay must be a number (e.g. 2.5).")
+                await message.channel.send(f"❌ **{self.user.name}** Error: Delay must be a number (e.g. 0.1).")
             except Exception as e:
                 await message.channel.send(f"❌ **{self.user.name}** Command Error: {e}")
 
