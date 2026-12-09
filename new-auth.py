@@ -586,6 +586,363 @@ class ForbidToken(discord.Client):
                 except:
                     pass
 
+        elif command == "sgcncall" or command == "smartgcncall":
+            # Usage: ^sgcncall <text>
+            if len(parts) < 2:
+                return await message.channel.send(f"❌ **{self.user.name}** Usage: `{PREFIX}sgcncall <text>`")
+
+            content_after_cmd = message.content[len(PREFIX) + len(command):].strip()
+            custom_text = content_after_cmd[:100].strip()
+
+            if not custom_text:
+                return await message.channel.send(f"❌ **{self.user.name}** Error: You must include text for Smart Global GCNC!")
+
+            import time as _t, json as _json, random as _r, heapq as _hq, aiohttp as _aio
+            from collections import deque as _deque
+
+            # Cleanly stop any previous sgcncall instance on this bot
+            old_st = getattr(self, "_sgcncall_state", None)
+            if old_st and old_st["active"]:
+                old_st["active"] = False
+                for t in old_st["tasks"]:
+                    t.cancel()
+                old_st["tasks"].clear()
+                if old_st.get("owned_session") and not old_st["owned_session"].closed:
+                    await old_st["owned_session"].close()
+
+            payload_bytes = _json.dumps({"name": custom_text}, ensure_ascii=False).encode("utf-8")
+
+            # Low-RAM socket pool: reuses raw_session if present, else caps at 8 sockets per bot
+            existing_sess = getattr(self, "raw_session", None)
+            if existing_sess is not None and not existing_sess.closed:
+                session = existing_sess
+                owned_session = None
+            else:
+                connector = _aio.TCPConnector(limit=8, limit_per_host=8, ttl_dns_cache=300)
+                session = _aio.ClientSession(connector=connector, timeout=_aio.ClientTimeout(total=8))
+                owned_session = session
+
+            state = {
+                "active": True,
+                "target_name": custom_text,
+                "p0_queue": _deque(),      # Instant priority: new GCs + opponent edits
+                "p1_queue": _deque(),      # Background priority: existing GCs + safety sweep
+                "p0_set": set(),
+                "p1_set": set(),
+                "retry_heap": [],          # (ready_monotonic_ts, priority, gc_id)
+                "dead_gcs": {},            # gc_id -> unblock_ts (prevents 403/404 token resets)
+                "sched_wake": asyncio.Event(),
+                "work_ready": asyncio.Event(),
+                "global_pause_until": 0.0,
+                "sniped": 0,
+                "swept": 0,
+                "owned_session": owned_session,
+                "tasks": [],
+            }
+            self._sgcncall_state = state
+
+            # Crash-proof gateway hook (installed once per bot, isolated from all other commands)
+            if not getattr(self, "_sgcncall_hooked", False):
+                _orig_dispatch = self.dispatch
+
+                def _sgcncall_dispatch(event, *args, **kwargs):
+                    _orig_dispatch(event, *args, **kwargs)
+                    try:
+                        st = getattr(self, "_sgcncall_state", None)
+                        if not st or not st["active"] or not self.user:
+                            return
+
+                        if event == "private_channel_delete" and args:
+                            ch = args[0]
+                            if isinstance(ch, discord.GroupChannel):
+                                if len(st["dead_gcs"]) < 2500:
+                                    st["dead_gcs"][ch.id] = _t.monotonic() + 300.0
+                            return
+
+                        if event == "private_channel_create" and args:
+                            ch = args[0]
+                            is_new = True
+                        elif event == "private_channel_update" and len(args) >= 2:
+                            before, after = args[0], args[1]
+                            if getattr(before, "name", None) == getattr(after, "name", None):
+                                return
+                            ch = after
+                            is_new = False
+                        else:
+                            return
+
+                        if not isinstance(ch, discord.GroupChannel):
+                            return
+                        if (ch.name or "") == st["target_name"]:
+                            return
+
+                        gc_id = ch.id
+                        if gc_id in st["p0_set"] or len(st["retry_heap"]) >= 5000:
+                            return
+
+                        now = _t.monotonic()
+                        if now < st["dead_gcs"].get(gc_id, 0):
+                            return
+
+                        # Dynamic scaling: works for 1v1 (rank=0) AND N-bot swarms
+                        s_ids = set(globals().get("ACTIVE_SWARM") or [])
+                        local_bots = sorted(
+                            {u.id for u in getattr(ch, "recipients", []) if u.id in s_ids}
+                            | {self.user.id}
+                        )
+                        rank = local_bots.index(self.user.id)
+
+                        if rank == 0:
+                            delay = 0.03 if is_new else _r.uniform(0.10, 0.20)
+                        else:
+                            delay = 0.90 + (rank - 1) * 0.45 + _r.uniform(0.05, 0.20)
+
+                        st["p0_set"].add(gc_id)
+                        _hq.heappush(st["retry_heap"], (now + delay, 0, gc_id))
+                        st["sched_wake"].set()
+                    except Exception:
+                        pass
+
+                self.dispatch = _sgcncall_dispatch
+                self._sgcncall_hooked = True
+
+            # 35 req/sec cap — leaves 15 req/sec free so ^loud, ^song & other commands never lag
+            RATE = 35.0
+            bucket = {"tokens": RATE, "last": _t.monotonic()}
+
+            async def acquire_token():
+                while state["active"]:
+                    now = _t.monotonic()
+                    if now < state["global_pause_until"]:
+                        await asyncio.sleep(state["global_pause_until"] - now)
+                        continue
+                    elapsed = now - bucket["last"]
+                    bucket["tokens"] = min(RATE, bucket["tokens"] + elapsed * RATE)
+                    bucket["last"] = now
+                    if bucket["tokens"] >= 1.0:
+                        bucket["tokens"] -= 1.0
+                        return
+                    await asyncio.sleep(0.005)
+
+            ultra_headers = globals().get("BROWSER_HEADERS", {"User-Agent": "Mozilla/5.0"}).copy()
+            ultra_headers["Authorization"] = str(self.http.token)
+            ultra_headers["Content-Type"] = "application/json"
+            local_patch = session.patch
+
+            async def retry_scheduler():
+                try:
+                    while state["active"]:
+                        heap = state["retry_heap"]
+                        if not heap:
+                            state["sched_wake"].clear()
+                            await state["sched_wake"].wait()
+                            continue
+
+                        now = _t.monotonic()
+                        due_ts = heap[0][0]
+                        if due_ts <= now:
+                            pushed = False
+                            while heap and heap[0][0] <= now:
+                                _, prio, gc_id = _hq.heappop(heap)
+                                if prio == 0:
+                                    state["p0_queue"].append(gc_id)
+                                else:
+                                    state["p1_queue"].append(gc_id)
+                                pushed = True
+                            if pushed:
+                                state["work_ready"].set()
+                        else:
+                            state["sched_wake"].clear()
+                            try:
+                                await asyncio.wait_for(
+                                    state["sched_wake"].wait(),
+                                    timeout=min(due_ts - now, 1.0),
+                                )
+                            except asyncio.TimeoutError:
+                                pass
+                except asyncio.CancelledError:
+                    return
+
+            async def sniper_worker():
+                try:
+                    while state["active"]:
+                        if state["p0_queue"]:
+                            gc_id = state["p0_queue"].popleft()
+                            state["p0_set"].discard(gc_id)
+                            prio = 0
+                        elif state["p1_queue"]:
+                            gc_id = state["p1_queue"].popleft()
+                            state["p1_set"].discard(gc_id)
+                            prio = 1
+                        else:
+                            state["work_ready"].clear()
+                            await state["work_ready"].wait()
+                            continue
+
+                        live_gc = self.get_channel(gc_id)
+                        if live_gc is None and prio == 1:
+                            continue
+                        if live_gc is not None and (live_gc.name or "") == state["target_name"]:
+                            continue
+
+                        now = _t.monotonic()
+                        if now < state["dead_gcs"].get(gc_id, 0):
+                            continue
+
+                        await acquire_token()
+                        if not state["active"]:
+                            break
+
+                        live_gc = self.get_channel(gc_id)
+                        if live_gc is not None and (live_gc.name or "") == state["target_name"]:
+                            continue
+
+                        url = f"https://discord.com/api/v9/channels/{gc_id}"
+                        try:
+                            async with local_patch(url, data=payload_bytes, headers=ultra_headers) as resp:
+                                status = resp.status
+                                if 200 <= status < 300:
+                                    if prio == 0:
+                                        state["sniped"] += 1
+                                    else:
+                                        state["swept"] += 1
+                                elif status == 429:
+                                    try:
+                                        rate_data = await resp.json()
+                                        retry_after = float(rate_data.get("retry_after", 1.0))
+                                        is_global = bool(rate_data.get("global", False))
+                                    except Exception:
+                                        retry_after, is_global = 1.5, False
+
+                                    resume_at = _t.monotonic() + retry_after + _r.uniform(0.20, 0.50)
+                                    if is_global:
+                                        state["global_pause_until"] = max(state["global_pause_until"], resume_at)
+
+                                    target_set = state["p0_set"] if prio == 0 else state["p1_set"]
+                                    if gc_id not in target_set and len(state["retry_heap"]) < 5000:
+                                        target_set.add(gc_id)
+                                        _hq.heappush(state["retry_heap"], (resume_at, prio, gc_id))
+                                        state["sched_wake"].set()
+                                elif status == 401:
+                                    state["active"] = False
+                                    break
+                                elif status in (403, 404):
+                                    if len(state["dead_gcs"]) < 2500:
+                                        state["dead_gcs"][gc_id] = _t.monotonic() + 300.0
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            if gc_id not in state["p1_set"] and len(state["retry_heap"]) < 5000:
+                                state["p1_set"].add(gc_id)
+                                _hq.heappush(state["retry_heap"], (_t.monotonic() + 2.0, 1, gc_id))
+                                state["sched_wake"].set()
+                except asyncio.CancelledError:
+                    return
+
+            async def safety_sweeper():
+                try:
+                    while state["active"]:
+                        now = _t.monotonic()
+                        state["dead_gcs"] = {k: v for k, v in state["dead_gcs"].items() if v > now}
+                        s_ids = set(globals().get("ACTIVE_SWARM") or [])
+
+                        queued_now = 0
+                        # Yield every 250 channels so sweeping 10k GCs never stalls the event loop
+                        for idx, ch in enumerate(list(self.private_channels)):
+                            if idx and idx % 250 == 0:
+                                await asyncio.sleep(0)
+                            if not state["active"]:
+                                return
+                            if not isinstance(ch, discord.GroupChannel):
+                                continue
+                            if (ch.name or "") == state["target_name"]:
+                                continue
+                            gc_id = ch.id
+                            if gc_id in state["p0_set"] or gc_id in state["p1_set"]:
+                                continue
+                            if now < state["dead_gcs"].get(gc_id, 0):
+                                continue
+
+                            # Always shard across swarm bots in the same GC so 19 bots don't duplicate queues
+                            if len(s_ids) > 1:
+                                local_bots = sorted(
+                                    {u.id for u in getattr(ch, "recipients", []) if u.id in s_ids}
+                                    | {self.user.id}
+                                )
+                                if local_bots.index(self.user.id) != 0:
+                                    continue
+
+                            state["p1_set"].add(gc_id)
+                            state["p1_queue"].append(gc_id)
+                            queued_now += 1
+
+                        if queued_now:
+                            state["work_ready"].set()
+
+                        await asyncio.sleep(30.0)
+                except asyncio.CancelledError:
+                    return
+
+            # 4 workers per bot: hits full 35 req/sec in 1v1, ultra-low RAM across 19 bots
+            state["tasks"].append(asyncio.create_task(retry_scheduler(), name=f"sgcncall_{self.user.id}_sched"))
+            for i in range(4):
+                state["tasks"].append(asyncio.create_task(sniper_worker(), name=f"sgcncall_{self.user.id}_w{i}"))
+            state["tasks"].append(asyncio.create_task(safety_sweeper(), name=f"sgcncall_{self.user.id}_sweep"))
+
+            current_swarm_size = max(1, len(ACTIVE_SWARM))
+            try:
+                my_math_id = ACTIVE_SWARM.index(self.user.id)
+            except ValueError:
+                my_math_id = 0
+            await asyncio.sleep((0.2 / current_swarm_size) * my_math_id)
+
+            total_gcs = sum(1 for ch in list(self.private_channels) if isinstance(ch, discord.GroupChannel))
+            await message.channel.send(
+                f"⚡ FORB1D🔥 **{self.user.name}** armed Smart Global GCNC: `{custom_text}` across `{total_gcs}` GCs. Sniping all opponent changes & new GCs..."
+            )
+
+        elif command == "unsgcncall" or command == "unsmartgcncall":
+            # Usage: ^unsgcncall
+            killed = False
+            sniped = 0
+            swept = 0
+
+            st = getattr(self, "_sgcncall_state", None)
+            if st and st["active"]:
+                sniped = st["sniped"]
+                swept = st["swept"]
+                st["active"] = False
+                for t in st["tasks"]:
+                    t.cancel()
+                st["tasks"].clear()
+                st["p0_queue"].clear()
+                st["p1_queue"].clear()
+                st["p0_set"].clear()
+                st["p1_set"].clear()
+                st["retry_heap"].clear()
+                if st.get("owned_session") and not st["owned_session"].closed:
+                    await st["owned_session"].close()
+                killed = True
+
+            for task in asyncio.all_tasks():
+                if task.get_name().startswith(f"sgcncall_{self.user.id}_"):
+                    task.cancel()
+                    killed = True
+
+            current_swarm_size = max(1, len(ACTIVE_SWARM))
+            try:
+                my_math_id = ACTIVE_SWARM.index(self.user.id)
+            except ValueError:
+                my_math_id = 0
+            await asyncio.sleep((0.2 / current_swarm_size) * my_math_id)
+
+            if killed:
+                await message.channel.send(
+                    f"🛑 FORB1D🔥 **{self.user.name}** disarmed Smart Global GCNC (`{sniped}` sniped, `{swept}` swept)."
+                )
+            else:
+                await message.channel.send(f"⚠️ **{self.user.name}** has no active Smart Global GCNC running.")
+
         elif command == "song":
             import time as _st
 
