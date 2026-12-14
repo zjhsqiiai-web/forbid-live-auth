@@ -3147,60 +3147,140 @@ class ForbidToken(discord.Client):
                 )
 
         elif command == "blacklist":
-            # 🛑 SECURITY: Restrict to main owner
+            # Usage: ^blacklist (global ON)  |  ^blacklist @user1 @user2  |  ^blacklist list
+            _seen = globals().setdefault("_BLACKLIST_CMD_SEEN", set())
+            if message.id in _seen:
+                return
+            _seen.add(message.id)
+            if len(_seen) > 300:
+                _seen.clear()
+
+            # SECURITY: Restrict to main owner (sent once cleanly)
             if message.author.id != MAIN_OWNER:
-                return await message.channel.send(f"❌ **{self.user.name}** Access Denied.")
-            
-            # Initialize global set if missing
-            if "BLACKLISTED_USERS" not in globals():
-                globals()["BLACKLISTED_USERS"] = set()
-            
+                try:
+                    await message.channel.send("❌ Access Denied: Only the Main Owner can use blacklist.")
+                except Exception:
+                    pass
+                return
+
+            _bl_set = globals().setdefault("BLACKLISTED_USERS", set())
+
+            # Quick viewer: ^blacklist list
+            if not message.mentions and len(parts) == 2 and parts[1].lower() == "list":
+                mode_str = "ON 🔴" if globals().get("GLOBAL_BLACKLIST_MODE", False) else "OFF 🟢"
+                if not _bl_set:
+                    return await message.channel.send(
+                        f"🛡️ **FORB1D🔥 Blacklist Status** — Global Mode: `{mode_str}` | Targeted Users: `0`"
+                    )
+                lines = [f"> 🚫 <@{uid}>" for uid in list(_bl_set)[:25]]
+                return await message.channel.send(
+                    f"🛡️ **FORB1D🔥 BLACKLISTED USERS ({len(_bl_set)})** | Global: `{mode_str}`\n" + "\n".join(lines)
+                )
+
             if not message.mentions:
-                # Force global mode to ON
                 globals()["GLOBAL_BLACKLIST_MODE"] = True
-                
-                # LEADER ELECTION: Only the primary bot sends the confirmation
-                if ACTIVE_SWARM and self.user.id == ACTIVE_SWARM[0]:
-                    await message.channel.send(f"🛡️ FORB1D🔥 Global Blacklist Mode: `ON 🔴 (Randos silently ignored)`")
-            else:
-                # Blacklist specific users
-                added = []
-                for target in message.mentions:
-                    # Prevent blacklisting yourself or granted users
-                    if target.id != MAIN_OWNER and target.id not in AUTHORIZED_USERS:
-                        globals()["BLACKLISTED_USERS"].add(target.id)
-                        if target.name not in added:
-                            added.append(target.name)
-                
-                if added and ACTIVE_SWARM and self.user.id == ACTIVE_SWARM[0]:
-                    await message.channel.send(f"🚫 FORB1D🔥 blacklisted: `{', '.join(added)}`. They will be silently ignored.")
+                try:
+                    await message.channel.send("🛡️ FORB1D🔥 Global Blacklist Mode: `ON 🔴 (Randos silently ignored)`")
+                except Exception:
+                    pass
+                return
+
+            # Block blacklisting MAIN_OWNER, AUTHORIZED_USERS, or your own swarm bots
+            protected_ids = {MAIN_OWNER} | set(AUTHORIZED_USERS) | set(ACTIVE_SWARM) | {self.user.id}
+            seen_targets = set()
+            added = []
+            already_bl = []
+            skipped_prot = []
+
+            for target in message.mentions:
+                if target.id in seen_targets:
+                    continue
+                seen_targets.add(target.id)
+                if target.id in protected_ids:
+                    skipped_prot.append(target.name)
+                    continue
+                if target.id not in _bl_set:
+                    _bl_set.add(target.id)
+                    added.append(target.name)
+                else:
+                    already_bl.append(target.name)
+
+            try:
+                if added:
+                    notes = []
+                    if already_bl:
+                        notes.append(f"already blacklisted: {', '.join(already_bl)}")
+                    if skipped_prot:
+                        notes.append(f"protected/ignored: {', '.join(skipped_prot)}")
+                    extra = f" *({' | '.join(notes)})*" if notes else ""
+                    await message.channel.send(
+                        f"🚫 FORB1D🔥 **Blacklisted**: `{', '.join(added)}` — silently ignored.{extra}"
+                    )
+                elif already_bl:
+                    await message.channel.send(
+                        f"⚠️ Already blacklisted: `{', '.join(already_bl)}`."
+                    )
+                else:
+                    await message.channel.send(
+                        f"⚠️ Cannot blacklist protected/swarm accounts: `{', '.join(skipped_prot)}`."
+                    )
+            except Exception:
+                pass
 
         elif command == "unblacklist":
-            # 🛑 SECURITY: Restrict to main owner
+            # Usage: ^unblacklist (global OFF + clear list)  |  ^unblacklist @user1 @user2
+            _seen = globals().setdefault("_BLACKLIST_CMD_SEEN", set())
+            if message.id in _seen:
+                return
+            _seen.add(message.id)
+            if len(_seen) > 300:
+                _seen.clear()
+
+            # SECURITY: Restrict to main owner
             if message.author.id != MAIN_OWNER:
                 return
-            
-            if "BLACKLISTED_USERS" not in globals():
-                globals()["BLACKLISTED_USERS"] = set()
-            
+
+            _bl_set = globals().setdefault("BLACKLISTED_USERS", set())
+
             if not message.mentions:
-                # Force global mode to OFF and wipe the list
                 globals()["GLOBAL_BLACKLIST_MODE"] = False
-                count = len(globals()["BLACKLISTED_USERS"])
-                globals()["BLACKLISTED_USERS"].clear()
-                
-                if ACTIVE_SWARM and self.user.id == ACTIVE_SWARM[0]:
-                    await message.channel.send(f"✅ FORB1D🔥 Global Blacklist Mode: `OFF 🟢` | Cleared {count} targeted users.")
-            else:
-                removed = []
-                for target in message.mentions:
-                    if target.id in globals()["BLACKLISTED_USERS"]:
-                        globals()["BLACKLISTED_USERS"].remove(target.id)
-                        if target.name not in removed:
-                            removed.append(target.name)
-                            
-                if removed and ACTIVE_SWARM and self.user.id == ACTIVE_SWARM[0]:
-                    await message.channel.send(f"✅ FORB1D🔥 removed from blacklist: `{', '.join(removed)}`")
+                count = len(_bl_set)
+                _bl_set.clear()
+                try:
+                    await message.channel.send(
+                        f"✅ FORB1D🔥 Global Blacklist Mode: `OFF 🟢` | Cleared `{count}` targeted user(s)."
+                    )
+                except Exception:
+                    pass
+                return
+
+            seen_targets = set()
+            removed = []
+            not_found = []
+
+            for target in message.mentions:
+                if target.id in seen_targets:
+                    continue
+                seen_targets.add(target.id)
+                was_present = target.id in _bl_set or str(target.id) in _bl_set
+                _bl_set.discard(target.id)
+                _bl_set.discard(str(target.id))
+                if was_present:
+                    removed.append(target.name)
+                else:
+                    not_found.append(target.name)
+
+            try:
+                if removed:
+                    await message.channel.send(
+                        f"✅ FORB1D🔥 **Removed from blacklist**: `{', '.join(removed)}` (`{len(_bl_set)}` remaining)."
+                    )
+                else:
+                    await message.channel.send(
+                        f"⚠️ Not currently blacklisted: `{', '.join(not_found)}`."
+                    )
+            except Exception:
+                pass
 
         elif command == "antiratelimit":
             sess = self.ensure_raw_session()
@@ -8950,16 +9030,21 @@ class ForbidToken(discord.Client):
                 print(f"❌ [{self.user.name}] Help Panel failed: {e}", flush=True)
        
     async def ram_cleaner_loop(self):
-        import ctypes
         await self.wait_until_ready()
         unlock_event = get_swarm_unlock_event()
 
+        try:
+            _libc = ctypes.CDLL("libc.so.6")
+        except Exception:
+            _libc = None
+
         def _trim_linux_ram():
-            try:
-                # Forces Linux (Railway) to actually hand freed Python RAM back to the container
-                ctypes.CDLL("libc.so.6").malloc_trim(0)
-            except Exception:
-                pass
+            if _libc is not None:
+                try:
+                    # Forces Linux (Railway) to hand freed Python heap pages back to the container
+                    _libc.malloc_trim(0)
+                except Exception:
+                    pass
 
         while not self.is_closed():
             try:
@@ -8969,21 +9054,30 @@ class ForbidToken(discord.Client):
                     continue
 
                 await asyncio.sleep(600)
-                if globals().get("SWARM_LOCKED"):
+                if globals().get("SWARM_LOCKED") or self.is_closed():
                     continue
 
-                # Leader-only: runs ONCE every 10 mins instead of firing per bot (fixes duplicate log spam)
+                # Leader-only: runs ONCE every 10 mins instead of firing per bot
                 if ACTIVE_SWARM and self.user.id != ACTIVE_SWARM[0]:
                     continue
 
+                # Prune finished tasks & empty channel entries across registries
+                for _reg in (spam_tasks, gcnc_tasks, globals().get("quest_tasks")):
+                    if not isinstance(_reg, dict):
+                        continue
+                    for cid in list(_reg.keys()):
+                        entry = _reg.get(cid)
+                        if isinstance(entry, list):
+                            alive = [t for t in entry if hasattr(t, "done") and not t.done()]
+                            if alive:
+                                _reg[cid] = alive
+                            else:
+                                _reg.pop(cid, None)
+                        elif not entry or (hasattr(entry, "done") and entry.done()):
+                            _reg.pop(cid, None)
+
                 collected = gc.collect()
                 _trim_linux_ram()
-                for channel_id in list(spam_tasks.keys()):
-                    if not spam_tasks.get(channel_id):
-                        spam_tasks.pop(channel_id, None)
-                for channel_id in list(gcnc_tasks.keys()):
-                    if not gcnc_tasks.get(channel_id):
-                        gcnc_tasks.pop(channel_id, None)
                 print(f"🧹 [Memory Engine] Deep RAM Purge complete. Freed {collected} dead objects.", flush=True)
             except asyncio.CancelledError:
                 return
