@@ -1,6 +1,7 @@
 import asyncio
+import ctypes
 import gc
-import itertools
+import heapq
 import json
 import logging
 import math
@@ -13,8 +14,6 @@ import textwrap
 import time
 import uuid
 import warnings
-import ctypes
-import heapq
 from collections import deque
 from pathlib import Path
 
@@ -37,6 +36,7 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s:%(name
 for _noisy in ('discord', 'discord.http', 'discord.voice_state', 'discord.player', 'werkzeug'):
     logging.getLogger(_noisy).setLevel(logging.ERROR)
 
+
 def _load_bundled_opus():
     if discord.opus.is_loaded():
         return
@@ -57,6 +57,7 @@ def _load_bundled_opus():
                     print(f"⚠️ [opus] Failed to load {path}: {e}", flush=True)
     print("❌ [opus] No bundled libopus found in PyAV — voice will fail", flush=True)
 
+
 _load_bundled_opus()
 
 # 🔥 UVLOOP ENGINE
@@ -76,41 +77,6 @@ if not discord.opus.is_loaded():
         print(f"⚠️ [System] Opus load warning (safe to ignore if audio works): {e}", flush=True)
 
 
-class PyAVMemoryAudio(discord.FFmpegOpusAudio):
-    def __init__(self, source, **kwargs):
-        executable = imageio_ffmpeg.get_ffmpeg_exe()
-        super().__init__(
-            source,
-            executable=executable,
-            before_options="-thread_queue_size 4096 -stream_loop -1",
-            options='-vn -b:a 128k -threads 0 -filter:a "volume=35.0,bass=g=30:f=50,aecho=0.8:0.9:50:0.4,acrusher=level_out=1.2:bits=8:mode=lin"'
-        )
-
-    def cleanup(self):
-        try:
-            super().cleanup()
-        except Exception:
-            pass
-
-
-class ForbidRTPOverdrive(discord.VoiceClient):
-    def __init__(self, client: discord.Client, channel: discord.abc.Connectable):
-        super().__init__(client, channel)
-
-    async def connect(self, *, reconnect: bool, **kwargs):
-        await super().connect(reconnect=reconnect, **kwargs)
-
-    async def on_voice_server_update(self, data):
-        await super().on_voice_server_update(data)
-
-    async def on_voice_state_update(self, data):
-        await super().on_voice_state_update(data)
-
-    def write(self, data):
-        if data:
-            super().write(data)
-
-
 # Global registries & configuration
 global_last_log = 0
 ACTIVE_SWARM = []
@@ -119,11 +85,11 @@ SSPAM_TARGETS = {}
 SGCNC_TARGETS = {}
 AUTO_REACT_TARGETS = {}
 GLOBAL_GCNC_ALL_TASKS = {}
-STATUS_OVERRIDE_ACTIVE = True
 BLACKLISTED_USERS = set()
 GLOBAL_BLACKLIST_MODE = False
 SWARM_LOCKED = False
 _SWARM_UNLOCK_EVENT = None
+
 
 def get_swarm_unlock_event():
     global _SWARM_UNLOCK_EVENT
@@ -132,6 +98,7 @@ def get_swarm_unlock_event():
         if not SWARM_LOCKED:
             _SWARM_UNLOCK_EVENT.set()
     return _SWARM_UNLOCK_EVENT
+
 
 PREFIX = "^"
 MAIN_OWNER = 1578858538455924879
@@ -221,15 +188,19 @@ class ForbidToken(discord.Client):
             url = f"https://discord.com/api/v10/applications/{app_id}/external-assets"
             headers = {
                 "Authorization": str(self.http.token),
-                "Content-Type": "application/json"
+                "Content-Type": "application/json",
             }
-            async with sess.post(url, json={"urls": [image_url]}, headers=headers) as resp:
+            async with sess.post(
+                url,
+                json={"urls": [image_url]},
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=8.0),
+            ) as resp:
+                raw_body = await resp.read()
                 if resp.status == 200:
-                    data = await resp.json()
-                    if data and isinstance(data, list) and "external_asset_path" in data[0]:
+                    data = orjson.loads(raw_body) if orjson else json.loads(raw_body.decode("utf-8", errors="ignore"))
+                    if data and isinstance(data, list) and isinstance(data[0], dict) and "external_asset_path" in data[0]:
                         return f"mp:{data[0]['external_asset_path']}"
-                else:
-                    await resp.read()
         except Exception:
             pass
         return ""
@@ -9046,6 +9017,8 @@ class ForbidToken(discord.Client):
 [ 👥 GROUP CHAT OPS ]
 > ^gcjoin <link>        (Join GC via Link)
 > ^gcnc <name> <delay>  (GC Name Flasher)
+> ^sgcncall <text>      (Smart GC Guard)
+> ^unsgcncall           (Stop GC Guard)
 > ^ungcnc               (Stop flasher)
 > ^gcleave              (Leave This GC)
 > ^gcleave all          (Leave ALL GCs)
@@ -9083,6 +9056,7 @@ class ForbidToken(discord.Client):
 > ^rs <text> <delay>    (Roast Spam)
 > ^cs <text> <delay>    (Custom Spam)
 > ^fs <text> <delay>    (Forward Spam)
+> ^sgcncall
 > ^sspam <text> @user1  (Fast Smart Spam)
 > ^unsspam @user        (Stop Smart Spam)
 > ^unspam               (Stop All Spam)
