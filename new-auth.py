@@ -1884,7 +1884,7 @@ class ForbidToken(discord.Client):
             song_task_name = f"song_{my_id}"
             loud_task_name = f"loud_{my_id}"
             for _t in asyncio.all_tasks():
-                if _t.get_name() in (song_task_name, loud_task_name, f"cam_{my_id}") and not _t.done(): and not _t.done():
+                if _t.get_name() in (song_task_name, loud_task_name, f"cam_{my_id}") and not _t.done():
                     _t.cancel()
 
             # ============================================================
