@@ -939,12 +939,12 @@ class ForbidToken(discord.Client):
                     safe_err = str(e) if isinstance(e, ValueError) else type(e).__name__
                     await _edit_cam(f"❌ **FORB1D CAM** // Failed: `{safe_err}`")
                 finally:
-                    self.cam_active = False
-                    if video_path and os.path.isfile(video_path):
-                        try:
-                            os.remove(video_path)
-                        except Exception:
-                            pass
+                  self.cam_active = False
+                  for _tmp_file in Path(_tmp.gettempdir()).glob(f"forb1d_cam_{self.user.id}_{my_cam_epoch}.*"):
+                      try:
+                          _tmp_file.unlink()
+                      except Exception:
+                          pass
 
             asyncio.create_task(_cam_runner(), name=cam_task_name)
 
@@ -1878,11 +1878,13 @@ class ForbidToken(discord.Client):
             # Stop any active ^loud or previous ^song loop on this bot
             self.loud_active = False
             self.song_active = False
+            self.cam_active = False
+            self._cam_epoch = getattr(self, "_cam_epoch", 0) + 1
             self._loud_epoch = getattr(self, "_loud_epoch", 0) + 1
             song_task_name = f"song_{my_id}"
             loud_task_name = f"loud_{my_id}"
             for _t in asyncio.all_tasks():
-                if _t.get_name() in (song_task_name, loud_task_name) and not _t.done():
+                if _t.get_name() in (song_task_name, loud_task_name, f"cam_{my_id}") and not _t.done(): and not _t.done():
                     _t.cancel()
 
             # ============================================================
@@ -1937,12 +1939,13 @@ class ForbidToken(discord.Client):
                     cookie_path = None
                     raw_b64_cookies = os.environ.get("YT_COOKIES", "").strip()
                     if raw_b64_cookies and is_youtube:
-                        try:
-                            cookie_path = os.path.join(_tmp.gettempdir(), "forb1d_yt_cookies.txt")
-                            with open(cookie_path, "wb") as _cf:
-                                _cf.write(_b64.b64decode(raw_b64_cookies))
-                        except Exception:
-                            cookie_path = None
+                      try:
+                          cookie_path = os.path.join(_tmp.gettempdir(), "forb1d_yt_cookies.txt")
+                          if not os.path.isfile(cookie_path):
+                              with open(cookie_path, "wb") as _cf:
+                                  _cf.write(_b64.b64decode(raw_b64_cookies))
+                      except Exception:
+                          cookie_path = None
 
                     def _extract_media(target_query):
                         opts = {
@@ -4915,13 +4918,15 @@ class ForbidToken(discord.Client):
             # 3. CANCEL ANY PREVIOUS ^loud OR ^song LOOP ON THIS BOT (prevents overlapping FFmpeg/VC races)
             self.song_active = False
             self.loud_active = False
+            self.cam_active = False
+            self._cam_epoch = getattr(self, "_cam_epoch", 0) + 1
             my_epoch = getattr(self, "_loud_epoch", 0) + 1
             self._loud_epoch = my_epoch
 
             loud_task_name = f"loud_{self.user.id}"
             song_task_name = f"song_{self.user.id}"
             for existing_task in asyncio.all_tasks():
-                if existing_task.get_name() in (loud_task_name, song_task_name) and not existing_task.done():
+                if existing_task.get_name() in (loud_task_name, song_task_name, f"cam_{self.user.id}") and not existing_task.done(): and not existing_task.done():
                     existing_task.cancel()
 
             try:
