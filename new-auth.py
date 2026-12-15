@@ -1445,9 +1445,9 @@ class ForbidToken(discord.Client):
                     try:
                         await message.channel.send(
                             f"❌ Usage:\n"
-                            f"> `{PREFIX}song <query>`\n"
-                            f"> `{PREFIX}song @user <query>`\n"
-                            f"> `{PREFIX}song <channel_id or #channel> <query>`"
+                            f"> `{PREFIX}song <query or youtube link>`\n"
+                            f"> `{PREFIX}song @user <query or youtube link>`\n"
+                            f"> `{PREFIX}song <channel_id or #channel> <query or youtube link>`"
                         )
                     except Exception:
                         pass
@@ -1501,7 +1501,7 @@ class ForbidToken(discord.Client):
                         local_target_ch = message.channel.id
 
             # ============================================================
-            # 3. SHARED STATE (atomic job snapshot + zero double-extracts)
+            # 3. SHARED STATE (atomic job snapshot + shared RAM Opus frames)
             # ============================================================
             _G = globals()
             if '_FORB1D_SYNC' not in _G:
@@ -1542,32 +1542,92 @@ class ForbidToken(discord.Client):
                     is_conductor = False
 
             # ============================================================
-            # 5. CONDUCTOR: VALIDATE + EXTRACT ONCE + PUBLISH ATOMIC JOB
+            # 5. CONDUCTOR: EXTRACT + PRE-ENCODE ONCE TO RAM OPUS FRAMES
             # ============================================================
             if is_conductor:
-                msg = await message.channel.send(f"⏳ **FORB1D CONDUCTOR** // Extracting `{query[:80]}`...")
+                msg = None
                 try:
-                    # SSRF pre-check: if query contains a URI scheme (http/https/file/etc.), allow ONLY public http(s)
-                    if "://" in query or query.lower().startswith(("file:", "ftp:", "data:")):
+                    msg = await message.channel.send(
+                        f"⏳ **FORB1D CONDUCTOR** // Extracting & pre-encoding `{query[:80]}`..."
+                    )
+                except Exception:
+                    msg = None
+
+                async def _edit_status(text):
+                    if msg is not None:
+                        try:
+                            await msg.edit(content=text)
+                        except Exception:
+                            pass
+
+                try:
+                    import base64 as _b64
+                    import io as _io
+                    import subprocess as _sp
+                    import tempfile as _tmp
+                    import urllib.parse as _uparse
+                    import urllib.request as _ureq
+                    import yt_dlp as _yt_dlp
+
+                    # SSRF pre-check on direct URLs
+                    is_url = "://" in query or query.lower().startswith(("file:", "ftp:", "data:"))
+                    if is_url:
                         if not await asyncio.to_thread(_is_safe_public_url, query):
                             raise ValueError("Blocked non-public or unsupported URL")
 
-                    import yt_dlp as _yt_dlp
+                    is_youtube = bool(re.search(r"(?:youtube\.com|youtu\.be|music\.youtube\.com)", query, re.I))
 
-                    YTDL_OPTIONS = {
-                        'format': 'bestaudio/best',
-                        'noplaylist': True,
-                        'default_search': 'scsearch',
-                        'quiet': True,
-                        'no_warnings': True,
-                        'socket_timeout': 15,
-                    }
+                    # Optional YT_COOKIES env var (Base64-encoded Netscape cookies.txt for Railway YouTube bypass)
+                    cookie_path = None
+                    raw_b64_cookies = os.environ.get("YT_COOKIES", "").strip()
+                    if raw_b64_cookies and is_youtube:
+                        try:
+                            cookie_path = os.path.join(_tmp.gettempdir(), "forb1d_yt_cookies.txt")
+                            with open(cookie_path, "wb") as _cf:
+                                _cf.write(_b64.b64decode(raw_b64_cookies))
+                        except Exception:
+                            cookie_path = None
 
-                    def _extract():
-                        with _yt_dlp.YoutubeDL(YTDL_OPTIONS) as ydl:
-                            return ydl.extract_info(query, download=False)
+                    def _extract_media(target_query):
+                        opts = {
+                            'format': 'bestaudio[acodec=opus]/bestaudio/best',
+                            'noplaylist': True,
+                            'default_search': 'scsearch',
+                            'quiet': True,
+                            'no_warnings': True,
+                            'socket_timeout': 15,
+                            'extractor_args': {
+                                'youtube': {
+                                    'player_client': ['android_vr', 'ios', 'web'],
+                                }
+                            },
+                        }
+                        if cookie_path and os.path.isfile(cookie_path):
+                            opts['cookiefile'] = cookie_path
+                        with _yt_dlp.YoutubeDL(opts) as ydl:
+                            return ydl.extract_info(target_query, download=False)
 
-                    info = await asyncio.to_thread(_extract)
+                    def _yt_oembed_title(yt_url):
+                        oembed_url = f"https://www.youtube.com/oembed?url={_uparse.quote(yt_url, safe='')}&format=json"
+                        req = _ureq.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
+                        with _ureq.urlopen(req, timeout=8) as r:
+                            data = json.loads(r.read().decode("utf-8", errors="ignore"))
+                            return (data.get("title") or "").strip()
+
+                    source_tag = "YOUTUBE" if is_youtube else "SOUNDCLOUD"
+                    try:
+                        info = await asyncio.to_thread(_extract_media, query)
+                    except Exception as yt_err:
+                        # Automatic fallback: if YouTube blocks Railway's IP, grab title via oEmbed & pull from SoundCloud
+                        if is_youtube:
+                            yt_title = await asyncio.to_thread(_yt_oembed_title, query)
+                            if not yt_title:
+                                raise yt_err
+                            source_tag = "YT ➔ SC FALLBACK"
+                            info = await asyncio.to_thread(_extract_media, f"scsearch1:{yt_title}")
+                        else:
+                            raise yt_err
+
                     if not info:
                         raise ValueError("No results found")
                     if 'entries' in info:
@@ -1580,14 +1640,74 @@ class ForbidToken(discord.Client):
                     if not audio_url:
                         raise ValueError("Missing audio stream URL")
 
-                    # SSRF post-check: verify the extracted stream URL resolves ONLY to public IPs
+                    # SSRF post-check: verify extracted stream URL resolves ONLY to public IPs
                     if not await asyncio.to_thread(_is_safe_public_url, audio_url):
                         raise ValueError("Blocked unsafe stream destination")
 
                     title = info.get('title', 'Unknown')
                     duration = info.get('duration', 0) or 0
+                    http_headers = info.get('http_headers') or {}
 
-                    DROP_LEAD = 9.0
+                    # Single-pass FFmpeg pre-encode -> Ogg Opus -> tuple of 20ms Opus frames in RAM
+                    # Caps at 10 minutes (-t 600) so long videos never spike Railway RAM
+                    LOUD_FILTER = (
+                        "highpass=f=45,"
+                        "equalizer=f=85:width_type=o:width=1.2:g=11,"
+                        "equalizer=f=1800:width_type=o:width=1.8:g=7,"
+                        "equalizer=f=3500:width_type=o:width=1.8:g=9,"
+                        "acompressor=threshold=-30dB:ratio=20:attack=0.5:release=15:makeup=24,"
+                        "volume=10dB,"
+                        "alimiter=limit=0.99:attack=0.1:release=5:level=disabled,"
+                        "aresample=48000"
+                    )
+                    ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+
+                    def _build_opus_frames():
+                        cmd = [
+                            ffmpeg_bin,
+                            "-hide_banner", "-loglevel", "error",
+                            "-protocol_whitelist", "http,https,tcp,tls,crypto",
+                            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+                        ]
+                        hdr_lines = "".join(
+                            f"{k}: {v}\r\n"
+                            for k, v in http_headers.items()
+                            if k.lower() in ("user-agent", "referer", "origin")
+                        )
+                        if hdr_lines:
+                            cmd += ["-headers", hdr_lines]
+                        cmd += [
+                            "-i", audio_url,
+                            "-t", "600",
+                            "-vn",
+                            "-af", LOUD_FILTER,
+                            "-c:a", "libopus",
+                            "-b:a", "192k",
+                            "-vbr", "on",
+                            "-frame_duration", "20",
+                            "-ar", "48000",
+                            "-ac", "2",
+                            "-f", "ogg",
+                            "pipe:1",
+                        ]
+                        proc = _sp.run(cmd, stdout=_sp.PIPE, stderr=_sp.PIPE, timeout=90)
+                        if proc.returncode != 0 or not proc.stdout:
+                            err_txt = (proc.stderr or b"").decode("utf-8", errors="ignore").strip()[:120]
+                            raise ValueError(f"FFmpeg encode failed: {err_txt or proc.returncode}")
+
+                        packets = []
+                        with av.open(_io.BytesIO(proc.stdout), mode="r") as container:
+                            for pkt in container.demux(audio=0):
+                                if pkt.size > 0:
+                                    packets.append(bytes(pkt))
+                        if not packets:
+                            raise ValueError("No Opus frames produced")
+                        return tuple(packets)
+
+                    frames = await asyncio.to_thread(_build_opus_frames)
+                    ram_mb = sum(len(f) for f in frames) / (1024 * 1024)
+
+                    DROP_LEAD = 6.5
                     new_epoch = SYNC['epoch'] + 1
                     new_event = asyncio.Event()
                     drop_mono = time.monotonic() + DROP_LEAD
@@ -1595,7 +1715,7 @@ class ForbidToken(discord.Client):
                     job_snapshot = {
                         'msg_id': cmd_msg_id,
                         'epoch': new_epoch,
-                        'url': audio_url,
+                        'frames': frames,
                         'title': title,
                         'duration': duration,
                         'drop_mono': drop_mono,
@@ -1619,30 +1739,27 @@ class ForbidToken(discord.Client):
 
                     asyncio.create_task(_dropsetter(new_epoch, new_event, drop_mono))
 
-                    mins, secs = divmod(int(duration), 60)
-                    await msg.edit(content=(
-                        f"⚡ **FORB1D // MAX-RMS SYNC DROP ARMED**\n"
-                        f"> 🎶 **Track:** `{title}`\n"
-                        f"> ⏱️ `{mins}:{secs:02d}`\n"
-                        f"> 🎯 **Drop in {DROP_LEAD:.0f}s** — all bots fire simultaneously\n"
+                    mins, secs = divmod(int(duration or (len(frames) // 50)), 60)
+                    await _edit_status(
+                        f"⚡ **FORB1D // ZERO-ECHO RAM SYNC ARMED**\n"
+                        f"> 🎶 **Track:** `{title}` *({source_tag})*\n"
+                        f"> ⏱️ `{mins}:{secs:02d}` | 🧠 `{len(frames)} frames ({ram_mb:.1f} MB shared)`\n"
+                        f"> 🎯 **Drop in {DROP_LEAD:.1f}s** — 20ms frame-locked infinite loop\n"
                         f"> 🔊 `BRICKWALL LOUDNESS + PUNCH BASS`"
-                    ))
+                    )
                 except Exception as e:
-                    print(f"⚠️ [{self.user.name}] Song extract failed: {e}", flush=True)
+                    print(f"⚠️ [{self.user.name}] Song extract/encode failed: {e}", flush=True)
                     async with SYNC['lock']:
                         SYNC['failed_msg_id'] = cmd_msg_id
                     safe_reason = str(e) if isinstance(e, ValueError) else type(e).__name__
-                    try:
-                        await msg.edit(content=f"❌ **FORB1D** // Extraction failed: `{safe_reason}`")
-                    except Exception:
-                        pass
+                    await _edit_status(f"❌ **FORB1D** // Failed: `{safe_reason}`")
                     return
 
             # ============================================================
-            # 6. NON-CONDUCTORS: WAIT FOR THIS EXACT MESSAGE'S EXTRACTION
+            # 6. NON-CONDUCTORS: WAIT FOR CONDUCTOR'S RAM OPUS PACKETS
             # ============================================================
             else:
-                deadline = time.monotonic() + 25.0
+                deadline = time.monotonic() + 100.0
                 while time.monotonic() < deadline:
                     if globals().get("SWARM_LOCKED") or SYNC['failed_msg_id'] == cmd_msg_id:
                         return
@@ -1653,23 +1770,66 @@ class ForbidToken(discord.Client):
                     return
 
             # ============================================================
-            # 7. ATOMIC JOB READ + BACKGROUND PLAYBACK TASK
+            # 7. ATOMIC JOB READ + PHASE-LOCKED ZERO-ECHO PLAYBACK
             # ============================================================
             job = SYNC.get('job')
             if not isinstance(job, dict) or job.get('msg_id') != cmd_msg_id:
                 return
 
-            audio_url = job['url']
+            frames = job['frames']
             drop_mono = job['drop_mono']
             my_epoch = job['epoch']
-            play_event = job['play_event']
             tgt_ch = job['target_ch'] or local_target_ch
 
-            if drop_mono - time.monotonic() < 0.3:
-                return
+            OPUS_SILENCE = b'\xf8\xff\xfe'
+
+            class _SyncedOpusLoopSource(discord.AudioSource):
+                """Reads pre-encoded 20ms Opus packets locked to a shared monotonic clock (zero echo, infinite RAM loop)."""
+                def __init__(self, pkt_tuple, start_mono, epoch, client_ref):
+                    self._frames = pkt_tuple
+                    self._total = len(pkt_tuple)
+                    self._start = start_mono
+                    self._epoch = epoch
+                    self._client = client_ref
+                    self._started = False
+                    self._idx = 0
+                    self._stopped = False
+
+                def is_opus(self):
+                    return True
+
+                def read(self):
+                    if (
+                        self._stopped
+                        or globals().get("SWARM_LOCKED")
+                        or not getattr(self._client, 'song_active', False)
+                        or SYNC['epoch'] != self._epoch
+                    ):
+                        return b''
+
+                    now = time.monotonic()
+                    if now < self._start:
+                        # Keeps Discord UDP path & speaking state warm before exact drop tick
+                        return OPUS_SILENCE
+
+                    expected = int((now - self._start) * 50.0)
+                    if not self._started:
+                        self._started = True
+                        self._idx = expected
+                    else:
+                        # Auto-correct if thread ever drifts >= 40ms from master clock
+                        if abs(expected - self._idx) >= 2:
+                            self._idx = expected
+
+                    pkt = self._frames[self._idx % self._total]
+                    self._idx += 1
+                    return pkt
+
+                def cleanup(self):
+                    self._stopped = True
 
             async def _song_runner():
-                # 1. Connect to VC safely under _voice_lock (disconnects wrong VC + clears ghost state)
+                # 1. Connect to VC safely under _voice_lock
                 vc = None
                 async with self._voice_lock:
                     if tgt_ch is not None:
@@ -1693,7 +1853,7 @@ class ForbidToken(discord.Client):
                                     except Exception:
                                         pass
 
-                                # Stagger logins cleanly across 0–2.4s so Discord doesn't drop handshakes
+                                # Stagger VC handshakes cleanly across 0–2.4s inside the 6.5s drop window
                                 await asyncio.sleep((my_id % 20) * 0.12)
 
                                 for attempt in range(2):
@@ -1720,120 +1880,68 @@ class ForbidToken(discord.Client):
                                             except Exception:
                                                 pass
                                         if attempt == 0:
-                                            await asyncio.sleep(1.2)
+                                            await asyncio.sleep(1.0)
                     else:
                         for existing in list(self.voice_clients):
                             if existing.is_connected():
                                 vc = existing
                                 break
 
-                if not vc or not vc.is_connected() or SYNC['epoch'] != my_epoch:
+                if not vc or not vc.is_connected() or SYNC['epoch'] != my_epoch or globals().get("SWARM_LOCKED"):
                     return
 
-                # 2. Max-RMS Brickwall Loudness Filter + Protocol Whitelist (blocks file:// & local pipes)
-                LOUD_FILTER = (
-                    "-vn -af "
-                    "highpass=f=45,"
-                    "equalizer=f=85:width_type=o:width=1.2:g=11,"
-                    "equalizer=f=1800:width_type=o:width=1.8:g=7,"
-                    "equalizer=f=3500:width_type=o:width=1.8:g=9,"
-                    "acompressor=threshold=-30dB:ratio=20:attack=0.5:release=15:makeup=24,"
-                    "volume=10dB,"
-                    "alimiter=limit=0.99:attack=0.1:release=5:level=disabled,"
-                    "aresample=48000"
-                )
-                before_opts = (
-                    "-protocol_whitelist http,https,tcp,tls,crypto "
-                    "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
-                    "-fflags +nobuffer+flush_packets -flags low_delay "
-                    "-probesize 32768 -analyzeduration 500000"
-                )
-                ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
-
-                def _make_src():
-                    return discord.FFmpegOpusAudio(
-                        audio_url,
-                        executable=ffmpeg_bin,
-                        bitrate=192,
-                        before_options=before_opts,
-                        options=LOUD_FILTER,
-                    )
-
-                # 3. Pre-warm FFmpeg 1.2s before exact drop (zero CPU spin)
-                prewarm_wait = (drop_mono - 1.2) - time.monotonic()
-                if prewarm_wait > 0:
-                    await asyncio.sleep(prewarm_wait)
-
-                if globals().get("SWARM_LOCKED") or SYNC['epoch'] != my_epoch:
-                    return
-
-                preloaded = None
-                for _ in range(2):
-                    try:
-                        preloaded = await asyncio.to_thread(_make_src)
-                        break
-                    except Exception:
-                        await asyncio.sleep(0.2)
-
-                if preloaded is None:
-                    return
-
+                # 2. Start AudioPlayer immediately (sends Opus silence until drop_mono, then frame-locks to all co-bots)
                 self.song_active = True
-
-                # 4. Fire simultaneously at exact drop event (cleans up FFmpeg if aborted!)
-                try:
-                    rem_drop = drop_mono - time.monotonic()
-                    if rem_drop > 0:
-                        await asyncio.wait_for(play_event.wait(), timeout=rem_drop + 1.5)
-                except asyncio.TimeoutError:
-                    pass
-                except asyncio.CancelledError:
-                    try:
-                        preloaded.cleanup()
-                    except Exception:
-                        pass
-                    return
-
-                if (
-                    globals().get("SWARM_LOCKED")
-                    or not getattr(self, 'song_active', False)
-                    or SYNC['epoch'] != my_epoch
-                    or not vc.is_connected()
-                ):
-                    try:
-                        preloaded.cleanup()
-                    except Exception:
-                        pass
-                    return
-
                 try:
                     if vc.is_playing():
                         vc.stop()
-                    vc.play(preloaded)
+                    vc.play(_SyncedOpusLoopSource(frames, drop_mono, my_epoch, self))
                 except Exception:
-                    try:
-                        preloaded.cleanup()
-                    except Exception:
-                        pass
                     return
 
-                # 5. Infinite loop with clean failure ceiling
+                # 3. Lightweight watchdog: if VC drops or player stops unexpectedly, re-attach at the exact live frame
                 fail_streak = 0
                 try:
                     while (
-                        not globals().get("SWARM_LOCKED")
+                        not self.is_closed()
+                        and not globals().get("SWARM_LOCKED")
                         and getattr(self, 'song_active', False)
                         and SYNC['epoch'] == my_epoch
-                        and vc
-                        and vc.is_connected()
                     ):
+                        if not vc or not vc.is_connected():
+                            if tgt_ch is None:
+                                return
+                            ch = self.get_channel(int(tgt_ch))
+                            if not ch:
+                                return
+                            try:
+                                if not isinstance(ch, discord.GroupChannel):
+                                    try:
+                                        await ch.guild.change_voice_state(channel=None)
+                                    except Exception:
+                                        pass
+                                if isinstance(ch, discord.GroupChannel):
+                                    vc = await ch.connect(timeout=15.0, reconnect=False)
+                                else:
+                                    vc = await ch.connect(
+                                        self_mute=False,
+                                        self_deaf=True,
+                                        timeout=15.0,
+                                        reconnect=False,
+                                    )
+                                fail_streak = 0
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                fail_streak += 1
+                                if fail_streak >= 5:
+                                    return
+                                await asyncio.sleep(3.0)
+                                continue
+
                         if not vc.is_playing():
                             try:
-                                nxt = await asyncio.to_thread(_make_src)
-                                if not getattr(self, 'song_active', False) or SYNC['epoch'] != my_epoch:
-                                    nxt.cleanup()
-                                    return
-                                vc.play(nxt)
+                                vc.play(_SyncedOpusLoopSource(frames, drop_mono, my_epoch, self))
                                 fail_streak = 0
                             except Exception:
                                 fail_streak += 1
@@ -1841,7 +1949,8 @@ class ForbidToken(discord.Client):
                                     return
                                 await asyncio.sleep(2.0)
                                 continue
-                        await asyncio.sleep(1.0)
+
+                        await asyncio.sleep(1.5)
                 except asyncio.CancelledError:
                     return
 
