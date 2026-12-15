@@ -302,13 +302,15 @@ class ForbidToken(discord.Client):
         # =========================================================
         if isinstance(message.channel, discord.GroupChannel) and message.type == discord.MessageType.channel_name_change:
             if message.author.id in SGCNC_TARGETS:
-                async def atomic_gcnc_override():
+                snap_name = SGCNC_TARGETS[message.author.id]
+                async def atomic_gcnc_override(base_name=snap_name):
                     try:
-                        base_name = SGCNC_TARGETS[message.author.id]
+                        if globals().get("SWARM_LOCKED"):
+                            return
                         templates = [
                             f"⚡ 𝗙𝗢𝗥𝗕𝟭𝗗 𝗞𝗜𝗡𝗚 【 {base_name} 】 ﷽﷽﷽",
                             f"👑 ＦＯＲＢ１Ｄ ＫＩ𝗡Ｇ ꧅ {base_name} ꧅ 𒐫𒐫𒐫",
-                            f"☠️ 𝐅𝐎𝐑𝐁𝟏𝐃 𝐊𝐈𝐍𝐆 ╳ {base_name} ╳ 𒈙𒈙𒈙"
+                            f"☠️ 𝐅𝐎𝐑𝐁𝟏𝐃 𝐊𝐈𝐍𝐆 ╳ {base_name} ╳ 𒈙𒈙𒈙",
                         ]
                         try:
                             my_math_id = ACTIVE_SWARM.index(self.user.id)
@@ -316,24 +318,25 @@ class ForbidToken(discord.Client):
                             my_math_id = 0
 
                         await asyncio.sleep(my_math_id * 0.03)
+                        if globals().get("SWARM_LOCKED"):
+                            return
                         chosen_template = templates[message.id % len(templates)][:100]
 
-                        # FIXED URL: /channels/{id} (removed erroneous /messages suffix)
                         target_url = f"https://discord.com/api/v9/channels/{message.channel.id}"
                         ultra_headers = BROWSER_HEADERS.copy()
                         ultra_headers["Authorization"] = str(self.http.token)
                         raw_packet = orjson.dumps({"name": chosen_template}) if orjson else json.dumps({"name": chosen_template}).encode()
+                        req_timeout = aiohttp.ClientTimeout(total=8.0)
 
                         sess = self.ensure_raw_session()
-                        async with sess.patch(target_url, data=raw_packet, headers=ultra_headers) as resp:
+                        async with sess.patch(target_url, data=raw_packet, headers=ultra_headers, timeout=req_timeout) as resp:
+                            body = await resp.read()
                             if resp.status == 429:
-                                body = await resp.read()
                                 rate_data = orjson.loads(body) if orjson else json.loads(body)
                                 await asyncio.sleep(float(rate_data.get("retry_after", 0.5)))
-                                async with sess.patch(target_url, data=raw_packet, headers=ultra_headers) as retry_resp:
-                                    await retry_resp.read()
-                            else:
-                                await resp.read()
+                                if not globals().get("SWARM_LOCKED"):
+                                    async with sess.patch(target_url, data=raw_packet, headers=ultra_headers, timeout=req_timeout) as retry_resp:
+                                        await retry_resp.read()
                     except Exception:
                         pass
 
@@ -345,56 +348,55 @@ class ForbidToken(discord.Client):
         author_id_int = message.author.id
         active_target_text = SSPAM_TARGETS.get(author_id_int) or SSPAM_TARGETS.get(str(author_id_int))
 
-        if active_target_text:
-            if message.guild is not None:
-                return
-            if message.id in self.processed_sspam_ids:
-                return
-            self.processed_sspam_ids.add(message.id)
-            if len(self.processed_sspam_ids) > 200:
-                self.processed_sspam_ids.clear()
+        if active_target_text and message.guild is None:
+            if message.id not in self.processed_sspam_ids:
+                self.processed_sspam_ids.add(message.id)
+                if len(self.processed_sspam_ids) > 200:
+                    self.processed_sspam_ids.clear()
 
-            async def trigger_stunning_mobile_pc_spam():
-                try:
-                    emojis = ["💀", "👑", "⚡", "🔥", "🔪", "🗡️", "⚔️", "🩸", "☠️", "🔱"]
-                    chosen_emoji = emojis[message.id % len(emojis)]
-                    stunning_templates = [
-                        "👑 **𝙁𝙊𝙍𝘽1𝘿  //  𝗧𝗛𝗘  𝗞𝗜𝗡𝗚**\n> ⚡ `{user_text} ({emoji})` ➔ <@{target_id}>",
-                        "⚡ **𝙁𝙊𝙍𝘽1𝘿  //  𝗢𝗩𝗘𝗥𝗟𝗢𝗥𝗗**\n> ☠️ `{user_text} ({emoji})` ➔ <@{target_id}>",
-                        "🔥 **𝙁𝙊𝙍𝘽1𝘿  //  𝗦𝗨𝗣𝗥𝗘𝗠𝗘**\n> 👑 `{user_text} ({emoji})` ➔ <@{target_id}>"
-                    ]
-                    raw_template = stunning_templates[message.id % len(stunning_templates)]
-                    base_content = (
-                        raw_template
-                        .replace("{user_text}", active_target_text)
-                        .replace("{emoji}", chosen_emoji)
-                        .replace("{target_id}", str(message.author.id))
-                    )
-                    spaced_content = base_content.replace(" ", " \u200B")
-                    multiplier = max(1, 1950 // (len(spaced_content) + 2))
-                    final_content = "\n\n".join([spaced_content] * multiplier)
-                    raw_packet = orjson.dumps({"content": final_content}) if orjson else json.dumps({"content": final_content}).encode()
+                async def trigger_stunning_mobile_pc_spam(snap_text=active_target_text):
+                    try:
+                        if globals().get("SWARM_LOCKED"):
+                            return
+                        emojis = ["💀", "👑", "⚡", "🔥", "🔪", "🗡️", "⚔️", "🩸", "☠️", "🔱"]
+                        chosen_emoji = emojis[message.id % len(emojis)]
+                        stunning_templates = [
+                            "👑 **𝙁𝙊𝙍𝘽1𝘿  //  𝗧𝗛𝗘  𝗞𝗜𝗡𝗚**\n> ⚡ `{user_text} ({emoji})` ➔ <@{target_id}>",
+                            "⚡ **𝙁𝙊𝙍𝘽1𝘿  //  𝗢𝗩𝗘𝗥𝗟𝗢𝗥𝗗**\n> ☠️ `{user_text} ({emoji})` ➔ <@{target_id}>",
+                            "🔥 **𝙁𝙊𝙍𝘽1𝘿  //  𝗦𝗨𝗣𝗥𝗘𝗠𝗘**\n> 👑 `{user_text} ({emoji})` ➔ <@{target_id}>",
+                        ]
+                        raw_template = stunning_templates[message.id % len(stunning_templates)]
+                        base_content = (
+                            raw_template
+                            .replace("{user_text}", snap_text)
+                            .replace("{emoji}", chosen_emoji)
+                            .replace("{target_id}", str(message.author.id))
+                        )
+                        spaced_content = base_content.replace(" ", " \u200B")
+                        multiplier = max(1, 1950 // (len(spaced_content) + 2))
+                        final_content = "\n\n".join([spaced_content] * multiplier)[:1990]
+                        raw_packet = orjson.dumps({"content": final_content}) if orjson else json.dumps({"content": final_content}).encode()
 
-                    target_url = f"https://discord.com/api/v9/channels/{message.channel.id}/messages"
-                    ultra_headers = BROWSER_HEADERS.copy()
-                    ultra_headers["Authorization"] = str(self.http.token)
+                        target_url = f"https://discord.com/api/v9/channels/{message.channel.id}/messages"
+                        ultra_headers = BROWSER_HEADERS.copy()
+                        ultra_headers["Authorization"] = str(self.http.token)
+                        req_timeout = aiohttp.ClientTimeout(total=8.0)
 
-                    sess = self.ensure_raw_session()
-                    async with sess.post(target_url, data=raw_packet, headers=ultra_headers) as resp:
-                        if resp.status == 429:
+                        sess = self.ensure_raw_session()
+                        async with sess.post(target_url, data=raw_packet, headers=ultra_headers, timeout=req_timeout) as resp:
                             body = await resp.read()
-                            rate_data = orjson.loads(body) if orjson else json.loads(body)
-                            await asyncio.sleep(float(rate_data.get("retry_after", 0.3)))
-                            async with sess.post(target_url, data=raw_packet, headers=ultra_headers) as r2:
-                                await r2.read()
-                        else:
-                            await resp.read()
-                            if resp.status not in (200, 201):
+                            if resp.status == 429:
+                                rate_data = orjson.loads(body) if orjson else json.loads(body)
+                                await asyncio.sleep(float(rate_data.get("retry_after", 0.3)))
+                                if not globals().get("SWARM_LOCKED"):
+                                    async with sess.post(target_url, data=raw_packet, headers=ultra_headers, timeout=req_timeout) as r2:
+                                        await r2.read()
+                            elif resp.status not in (200, 201):
                                 print(f"⚠️ [SSPAM Error] Status: {resp.status}", flush=True)
-                except Exception as e:
-                    print(f"⚠️ [SSPAM Critical Exception]: {e}", flush=True)
+                    except Exception as e:
+                        print(f"⚠️ [SSPAM Critical Exception]: {e}", flush=True)
 
-            asyncio.create_task(trigger_stunning_mobile_pc_spam())
+                asyncio.create_task(trigger_stunning_mobile_pc_spam())
 
         # =========================================================
         # 🎯 THE SLIDE ENGINE 🎯
@@ -423,13 +425,17 @@ class ForbidToken(discord.Client):
         # =========================================================
         # 🟢 THE AUTO-REACT ENGINE
         # =========================================================
-        if message.author.id in AUTO_REACT_TARGETS:
-            async def apply_auto_react():
+        react_emoji = AUTO_REACT_TARGETS.get(message.author.id)
+        if react_emoji:
+            async def apply_auto_react(emoji_str=react_emoji):
                 try:
-                    emoji_to_react = AUTO_REACT_TARGETS[message.author.id]
+                    if globals().get("SWARM_LOCKED"):
+                        return
                     my_math_id = self.user.id % 8
                     await asyncio.sleep((my_math_id * 0.15) + random.uniform(0.01, 0.05))
-                    await message.add_reaction(emoji_to_react)
+                    if globals().get("SWARM_LOCKED") or message.author.id not in AUTO_REACT_TARGETS:
+                        return
+                    await message.add_reaction(emoji_str)
                 except Exception:
                     pass
             asyncio.create_task(apply_auto_react())
@@ -1440,9 +1446,11 @@ class ForbidToken(discord.Client):
             # Stop any active ^loud or previous ^song loop on this bot
             self.loud_active = False
             self.song_active = False
+            self._loud_epoch = getattr(self, "_loud_epoch", 0) + 1
             song_task_name = f"song_{my_id}"
+            loud_task_name = f"loud_{my_id}"
             for _t in asyncio.all_tasks():
-                if _t.get_name() == song_task_name and not _t.done():
+                if _t.get_name() in (song_task_name, loud_task_name) and not _t.done():
                     _t.cancel()
 
             # ============================================================
@@ -1816,6 +1824,7 @@ class ForbidToken(discord.Client):
 
             # 1. Kill playback/RGB flags & disarm pending ^song sync drops BEFORE disconnecting voice
             self.loud_active = False
+            self._loud_epoch = getattr(self, "_loud_epoch", 0) + 1
             self.song_active = False
             self.stop_rgb_task()
 
@@ -1885,14 +1894,16 @@ class ForbidToken(discord.Client):
                         except Exception:
                             pass
 
-            # 4. Cancel ALL upgraded background tasks owned by this bot (including quest/song/loud/gcleaveall/gcremoveall)
+            # 4. Cancel ALL upgraded background tasks owned by this bot
             _my_uid = str(self.user.id)
             _exact_names = {
                 f"quest_{_my_uid}",
                 f"song_{_my_uid}",
                 f"loud_{_my_uid}",
+                f"rgbstream_{_my_uid}",
                 f"gcncall_{_my_uid}",
                 f"gcspamall_{_my_uid}",
+                f"gcleave_{_my_uid}",
                 f"gcleaveall_{_my_uid}",
                 f"gcremoveall_{_my_uid}",
             }
@@ -1903,10 +1914,15 @@ class ForbidToken(discord.Client):
                 _tname = _task.get_name()
                 if (
                     _tname in _exact_names
-                    or _tname.startswith((f"sgcncall_{_my_uid}", f"quest_{_my_uid}_"))
+                    or _tname.startswith((
+                        f"sgcncall_{_my_uid}",
+                        f"quest_{_my_uid}_",
+                        f"serverjoin_{_my_uid}_",
+                        f"serverleave_{_my_uid}_",
+                    ))
                     or (
-                        _tname.startswith(("cgcnc_", "gccreate_", "gccall_", "cms_", "spam_", "gcnc_"))
-                        and (f"_{_my_uid}" in _tname or _tname.endswith(f"_{_my_uid}"))
+                        _tname.startswith(("cgcnc_", "gccreate_", "gccall_", "cms_", "spam_", "gcnc_", "arcade_"))
+                        and (f"_{_my_uid}_" in _tname or _tname.endswith(f"_{_my_uid}"))
                     )
                 ):
                     _task.cancel()
@@ -2023,25 +2039,35 @@ class ForbidToken(discord.Client):
             return
             
         elif command == "unplay":
-            # 🛑 GLOBAL EMP: Instantly kills all active Arcade sessions across the swarm
-            if message.author.id != MAIN_OWNER: 
+            if message.author.id != MAIN_OWNER:
                 return
-                
-            globals()["ARCADE_KILL_SWITCH"] = True
-            
-            try: await message.delete()
-            except Exception: pass
-            
-            override_msg = await message.channel.send("> 🛑 **[SWARM OVERRIDE]** Transmitting EMP kill signal to all Arcade nodes...")
-            await asyncio.sleep(2.0)
-            
-            # Reset the flag so you can use ^play again later
-            globals()["ARCADE_KILL_SWITCH"] = False
-            
-            try: await override_msg.delete()
-            except Exception: pass
-            return
+            _unplay_seen = globals().setdefault("_UNPLAY_CMD_SEEN", set())
+            if message.id in _unplay_seen:
+                return
+            _unplay_seen.add(message.id)
+            if len(_unplay_seen) > 200:
+                _unplay_seen.clear()
 
+            globals()["ARCADE_KILL_SWITCH"] = True
+            for _t in asyncio.all_tasks():
+                if _t.get_name().startswith("arcade_") and not _t.done():
+                    _t.cancel()
+
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            try:
+                override_msg = await message.channel.send(
+                    "> 🛑 **[SWARM OVERRIDE]** Transmitting EMP kill signal to all Arcade nodes..."
+                )
+                await asyncio.sleep(1.5)
+                await override_msg.delete()
+            except Exception:
+                pass
+            if not globals().get("SWARM_LOCKED"):
+                globals()["ARCADE_KILL_SWITCH"] = False
+            return
         
         elif command == "play":
             # Usage: ^play  OR  ^play @bot
@@ -3316,12 +3342,29 @@ class ForbidToken(discord.Client):
                     self._gov_patched = False
                 await message.channel.send(f"⚠️ FORB1D🔥 **{self.user.name}** disengaged Governor. Max socket speed restored.")
 
-        elif command == "shutdown" or command == "kill":
+        elif command in ("shutdown", "kill"):
+            _sd_seen = globals().setdefault("_SHUTDOWN_CMD_SEEN", set())
+            if message.id in _sd_seen:
+                return
+            _sd_seen.add(message.id)
+            if len(_sd_seen) > 100:
+                _sd_seen.clear()
+
             if message.author.id != MAIN_OWNER:
-                return await message.channel.send(f"❌ **{self.user.name}** Access Denied: Only the main owner can shut down the network.")
-            await message.channel.send(f"💀 **{self.user.name}** shutting down cleanly...")
-            await self.close()
-            # Exits cleanly instead of SIGSTOP-freezing the Railway container while burning credits
+                try:
+                    await message.channel.send("❌ Access Denied: Only the main owner can shut down the network.")
+                except Exception:
+                    pass
+                return
+
+            try:
+                await message.channel.send(f"💀 **FORB1D🔥** Shutting down entire network (`{len(ACTIVE_SWARM) or 1}` nodes) cleanly...")
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(self.close(), timeout=5.0)
+            except Exception:
+                pass
             os._exit(0)
             
 
@@ -5486,6 +5529,7 @@ class ForbidToken(discord.Client):
                     f"rgbstream_{_my_uid}",
                     f"gcncall_{_my_uid}",
                     f"gcspamall_{_my_uid}",
+                    f"gcleave_{_my_uid}",
                     f"gcleaveall_{_my_uid}",
                     f"gcremoveall_{_my_uid}",
                 }
@@ -5634,7 +5678,7 @@ class ForbidToken(discord.Client):
                         "gcspamall_", "gcncall_", "sgcncall_", "gccreate_",
                         "gccall_", "cms_", "quest_", "song_", "loud_",
                         "rgbstream_", "arcade_", "serverjoin_", "serverleave_",
-                        "gcleaveall_", "gcremoveall_",
+                        "gcleave_", "gcleaveall_", "gcremoveall_",
                     )
                     for _task in asyncio.all_tasks():
                         if _task is cur_task or _task.done():
@@ -5686,8 +5730,11 @@ class ForbidToken(discord.Client):
                         "_AUTOREACT_CMD_SEEN",
                         "_SLIDE_CMD_SEEN",
                         "_GRANT_CMD_SEEN",
+                        "_BLACKLIST_CMD_SEEN",
                         "_UNSPAM_KILLED",
                         "_PLAY_CMD_SEEN",
+                        "_UNPLAY_CMD_SEEN",
+                        "_SHUTDOWN_CMD_SEEN",
                         "_LOCK_CMD_SEEN",
                         "_RESET_DENY_SEEN",
                         "_RPC_ASSET_CACHE",
@@ -8382,37 +8429,84 @@ class ForbidToken(discord.Client):
                 print(f"✅ [{self.user.name}] Left GC: {message.channel.id}", flush=True)
 
             elif mode == "all":
-                # Get a list of every single GC the bot is currently inside
-                gcs_to_leave = [ch for ch in self.private_channels if isinstance(ch, discord.GroupChannel)]
-                
-                # 200 IQ PLAY: If we are currently standing in a GC, we must leave it LAST.
-                # Otherwise, the bot will lose access to the channel and can't send the final message!
+                task_name = f"gcleave_{self.user.id}"
+                for existing_task in asyncio.all_tasks():
+                    if existing_task.get_name() == task_name and not existing_task.done():
+                        return await message.channel.send(f"⚠️ **{self.user.name}** is already running mass GC extraction.")
+
+                gcs_to_leave = [ch for ch in list(self.private_channels) if isinstance(ch, discord.GroupChannel)]
                 current_is_gc = isinstance(message.channel, discord.GroupChannel)
-                if current_is_gc and message.channel in gcs_to_leave:
-                    gcs_to_leave.remove(message.channel)
-                
-                leave_count = 0
-                for gc_ch in gcs_to_leave:
-                    try:
-                        await gc_ch.leave()
-                        leave_count += 1
-                        await asyncio.sleep(random.uniform(0.8, 2.0))
-                    except Exception as e:
-                        print(f"❌ [{self.user.name}] Failed to leave GC {gc_ch.id}: {e}", flush=True)
-                
-                # Now that the background wipe is done, ALL bots report their total count
-                await asyncio.sleep(jitter)
-                total_left = leave_count + (1 if current_is_gc else 0)
-                # Creates a perfect 1-second line-up based on the bot's ID
-                await asyncio.sleep(self.user.id % 8 * 1.0)
-                await message.channel.send(f"✅ FORB1D🔥 **{self.user.name}** successfully extracted from {total_left} GCs.")
-                print(f"✅ [{self.user.name}] Mass GC extraction complete.", flush=True)
-                
-                # FINALLY: Leave the current GC as the absolute last step
                 if current_is_gc:
-                    await asyncio.sleep(0.5)
-                    await asyncio.sleep(1.0)
-                    await message.channel.leave()
+                    gcs_to_leave = [ch for ch in gcs_to_leave if ch.id != message.channel.id]
+
+                channel_id = message.channel.id
+
+                async def _gcleave_all_runner():
+                    leave_count = 0
+                    try:
+                        for gc_ch in gcs_to_leave:
+                            if globals().get("SWARM_LOCKED") or self.is_closed():
+                                return
+                            while True:
+                                if globals().get("SWARM_LOCKED") or self.is_closed():
+                                    return
+                                try:
+                                    await gc_ch.leave()
+                                    leave_count += 1
+                                    await asyncio.sleep(random.uniform(0.8, 2.0))
+                                    break
+                                except discord.HTTPException as e:
+                                    if e.status == 429:
+                                        retry = getattr(e, "retry_after", None)
+                                        if retry is None and getattr(e, "response", None) is not None:
+                                            retry = e.response.headers.get("Retry-After")
+                                        try:
+                                            wait_s = max(0.5, float(retry))
+                                        except (TypeError, ValueError):
+                                            wait_s = 5.0
+                                        await asyncio.sleep(wait_s + 0.5)
+                                        continue
+                                    elif e.status == 401:
+                                        return
+                                    else:
+                                        break
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception:
+                                    break
+
+                        total_left = leave_count + (1 if current_is_gc else 0)
+                        try:
+                            my_idx = ACTIVE_SWARM.index(self.user.id)
+                        except ValueError:
+                            my_idx = self.user.id % 8
+                        await asyncio.sleep(jitter + (my_idx % 8) * 0.6)
+                        try:
+                            await message.channel.send(
+                                f"✅ FORB1D🔥 **{self.user.name}** successfully extracted from `{total_left}` GCs."
+                            )
+                        except Exception:
+                            pass
+                        print(f"✅ [{self.user.name}] Mass GC extraction complete ({total_left}).", flush=True)
+
+                        if current_is_gc and not globals().get("SWARM_LOCKED"):
+                            await asyncio.sleep(1.0)
+                            try:
+                                await message.channel.leave()
+                            except Exception:
+                                pass
+                    except asyncio.CancelledError:
+                        return
+                    finally:
+                        cur_t = asyncio.current_task()
+                        ch_list = gcnc_tasks.get(channel_id)
+                        if isinstance(ch_list, list) and cur_t in ch_list:
+                            ch_list.remove(cur_t)
+                            if not ch_list:
+                                gcnc_tasks.pop(channel_id, None)
+
+                t = asyncio.create_task(_gcleave_all_runner(), name=task_name)
+                gcnc_tasks.setdefault(channel_id, []).append(t)
 
         elif command == "gcleaveall":
             # Usage: ^gcleaveall @bot1 @bot2
@@ -8449,9 +8543,13 @@ class ForbidToken(discord.Client):
                     f"⚠️ **{self.user.name}** is not inside any Group Chats."
                 )
 
-            panel_msg = await message.channel.send(
-                f"`[!] FORB1D🔥 // NODE {self.user.name} INITIATING GHOST PROTOCOL ({total_target} GCs)...`"
-            )
+            channel_id = message.channel.id
+            try:
+                panel_msg = await message.channel.send(
+                    f"`[!] FORB1D🔥 // NODE {self.user.name} INITIATING GHOST PROTOCOL ({total_target} GCs)...`"
+                )
+            except Exception:
+                return
 
             async def _safe_edit(text):
                 try:
@@ -8484,13 +8582,13 @@ class ForbidToken(discord.Client):
 
                 try:
                     for gc_ch in gcs_to_leave:
-                        if globals().get("SWARM_LOCKED"):
+                        if globals().get("SWARM_LOCKED") or self.is_closed():
                             await _safe_edit(build_panel("HALTED // SWARM LOCKED."))
                             return
 
                         consecutive_net_err = 0
                         while True:
-                            if globals().get("SWARM_LOCKED"):
+                            if globals().get("SWARM_LOCKED") or self.is_closed():
                                 await _safe_edit(build_panel("HALTED // SWARM LOCKED."))
                                 return
 
@@ -8502,7 +8600,6 @@ class ForbidToken(discord.Client):
 
                             except discord.HTTPException as e:
                                 if e.status == 429:
-                                    # Properly read Retry-After header or attribute (never defaults blindly)
                                     retry = getattr(e, "retry_after", None)
                                     if retry is None and getattr(e, "response", None) is not None:
                                         retry = e.response.headers.get("Retry-After")
@@ -8517,12 +8614,10 @@ class ForbidToken(discord.Client):
                                     continue
 
                                 elif e.status == 401:
-                                    # Token invalidated -> stop immediately to prevent invalid-request flood
                                     await _safe_edit(build_panel("HALTED // HTTP 401 UNAUTHORIZED"))
                                     return
 
                                 else:
-                                    # 403/404 (already left/kicked/deleted) -> skip safely
                                     skipped_count += 1
                                     break
 
@@ -8537,7 +8632,6 @@ class ForbidToken(discord.Client):
                                 skipped_count += 1
                                 break
 
-                        # Throttled live progress panel (once every 5s via monotonic clock)
                         now_m = time.monotonic()
                         if now_m - last_edit_time >= 5.0:
                             await _safe_edit(build_panel("EXTRACTION IN PROGRESS..."))
@@ -8554,7 +8648,7 @@ class ForbidToken(discord.Client):
                         flush=True,
                     )
 
-                    if current_is_gc:
+                    if current_is_gc and not globals().get("SWARM_LOCKED"):
                         await asyncio.sleep(1.0)
                         try:
                             await message.channel.leave()
@@ -8564,9 +8658,16 @@ class ForbidToken(discord.Client):
                 except asyncio.CancelledError:
                     await _safe_edit(build_panel("TERMINATED BY USER."))
                     return
+                finally:
+                    cur_t = asyncio.current_task()
+                    ch_list = gcnc_tasks.get(channel_id)
+                    if isinstance(ch_list, list) and cur_t in ch_list:
+                        ch_list.remove(cur_t)
+                        if not ch_list:
+                            gcnc_tasks.pop(channel_id, None)
 
             task = asyncio.create_task(extract_gcs_loop(), name=task_name)
-            gcnc_tasks.setdefault(message.channel.id, []).append(task)
+            gcnc_tasks.setdefault(channel_id, []).append(task)
                 
         elif command == "stream":
             # Usage: ^stream <text>  |  ^stream @bot <text>  |  ^stream stop  |  ^stream @bot stop
@@ -9085,17 +9186,34 @@ class ForbidToken(discord.Client):
                 print(f"⚠️ [Memory Engine] Purge failed: {e}", flush=True)
 
     async def close(self):
-        # Cleanly close sgcncall session if active
         st = getattr(self, "_sgcncall_state", None)
-        if st:
+        self._sgcncall_state = None
+        if isinstance(st, dict):
             st["active"] = False
-            for _t in st.get("tasks", []):
+            for _ev_k in ("sched_wake", "work_ready", "sweep_wake"):
+                if st.get(_ev_k) is not None:
+                    st[_ev_k].set()
+            _to_stop = [t for t in list(st.get("tasks", [])) if hasattr(t, "done") and not t.done()]
+            for _t in _to_stop:
                 _t.cancel()
-            _sess = st.get("session") or st.get("owned_session")
-            if _sess and not _sess.closed:
-                await _sess.close()
+            if _to_stop:
+                try:
+                    await asyncio.wait_for(asyncio.gather(*_to_stop, return_exceptions=True), timeout=3.0)
+                except Exception:
+                    pass
+            st.get("tasks", []).clear()
+            for _sk in ("session", "owned_session"):
+                _sess = st.get(_sk)
+                if _sess and not _sess.closed:
+                    try:
+                        await _sess.close()
+                    except Exception:
+                        pass
         if self.raw_session and not self.raw_session.closed:
-            await self.raw_session.close()
+            try:
+                await self.raw_session.close()
+            except Exception:
+                pass
         await super().close()
 
 
