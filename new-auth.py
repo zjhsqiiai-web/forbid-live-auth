@@ -9349,7 +9349,7 @@ class ForbidToken(discord.Client):
 [ 🎯 TARGETING & SPAM OPS ]
 > ^loud @user           (Loud On User)
 > ^unloud               (Stop Loud)
-> ^autoreact @user 💀  (Reactors)
+> ^autoreact @user      (Reactors)
 > ^unautoreact          (Remove Reactors)
 > ^unautoreact @user    (Unlock @user)
 > ^rs <text> <delay>    (Roast Spam)
