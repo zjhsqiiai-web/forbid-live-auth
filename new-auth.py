@@ -1590,12 +1590,18 @@ class ForbidToken(discord.Client):
 
                     def _extract_media(target_query):
                         opts = {
-                            'format': 'bestaudio[acodec=opus]/bestaudio/best',
+                            'format': 'bestaudio/best/bestaudio*',
                             'noplaylist': True,
                             'default_search': 'scsearch',
                             'quiet': True,
                             'no_warnings': True,
                             'socket_timeout': 15,
+                            'extractor_args': {
+                                'youtube': {
+                                    # tv & web_safari work with cookies and return playable audio without needing Node/Deno
+                                    'player_client': ['tv', 'web_safari', 'web'],
+                                }
+                            },
                         }
                         if cookie_path and os.path.isfile(cookie_path):
                             opts['cookiefile'] = cookie_path
