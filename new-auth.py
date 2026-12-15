@@ -2,6 +2,7 @@ import asyncio
 import ctypes
 import gc
 import heapq
+import ipaddress
 import json
 import logging
 import math
@@ -9,13 +10,15 @@ import os
 import random
 import re
 import secrets
+import socket
 import sys
 import textwrap
 import time
 import uuid
 import warnings
-from collections import deque
+from collections import OrderedDict, deque
 from pathlib import Path
+from urllib.parse import urlparse
 
 import aiohttp
 import av
@@ -41,20 +44,25 @@ def _load_bundled_opus():
     if discord.opus.is_loaded():
         return
     av_dir = Path(av.__file__).resolve().parent
-    search_roots = [av_dir, av_dir.parent, av_dir.parent / "av.libs"]
+    # Strictly scoped to PyAV folders (never scans all of site-packages)
+    search_roots = [av_dir, av_dir.parent / "av.libs"]
     patterns = ["libopus*.so*", "libopus*.dylib*", "opus*.dll"]
     for root in search_roots:
         if not root.exists():
             continue
+        root_resolved = root.resolve()
         for pattern in patterns:
             for path in root.rglob(pattern):
                 try:
-                    discord.opus.load_opus(str(path))
+                    resolved = path.resolve()
+                    if not resolved.is_file() or not resolved.is_relative_to(root_resolved):
+                        continue
+                    discord.opus.load_opus(str(resolved))
                     if discord.opus.is_loaded():
-                        print(f"✅ [opus] Loaded bundled libopus: {path.name}", flush=True)
+                        print(f"✅ [opus] Loaded bundled libopus: {resolved.name}", flush=True)
                         return
                 except Exception as e:
-                    print(f"⚠️ [opus] Failed to load {path}: {e}", flush=True)
+                    print(f"⚠️ [opus] Failed to load {path.name}: {e}", flush=True)
     print("❌ [opus] No bundled libopus found in PyAV — voice will fail", flush=True)
 
 
@@ -79,6 +87,7 @@ if not discord.opus.is_loaded():
 
 # Global registries & configuration
 global_last_log = 0
+CLIENTS = []
 ACTIVE_SWARM = []
 SLIDE_TARGETS = set()
 SSPAM_TARGETS = {}
@@ -86,7 +95,7 @@ SGCNC_TARGETS = {}
 AUTO_REACT_TARGETS = {}
 GLOBAL_GCNC_ALL_TASKS = {}
 BLACKLISTED_USERS = set()
-GLOBAL_BLACKLIST_MODE = False
+GLOBAL_BLACKLIST_MODE = True  # Randos silently ignored by default after restarts
 SWARM_LOCKED = False
 _SWARM_UNLOCK_EVENT = None
 
@@ -98,6 +107,36 @@ def get_swarm_unlock_event():
         if not SWARM_LOCKED:
             _SWARM_UNLOCK_EVENT.set()
     return _SWARM_UNLOCK_EVENT
+
+
+def _mark_seen(store_name: str, key, max_size: int = 300) -> bool:
+    """FIFO-bounded dedup: returns True once per key, evicting only the oldest entry."""
+    store = globals().setdefault(store_name, OrderedDict())
+    if key in store:
+        return False
+    store[key] = True
+    while len(store) > max_size:
+        store.popitem(last=False)
+    return True
+
+
+def _is_safe_public_url(raw_url: str) -> bool:
+    """Allows only public http(s) endpoints (blocks SSRF to localhost/LAN/metadata IPs)."""
+    try:
+        parsed = urlparse(raw_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        infos = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+        if not infos:
+            return False
+        for _, _, _, _, sockaddr in infos:
+            ip = ipaddress.ip_address(sockaddr[0])
+            if not ip.is_global:
+                return False
+        return True
+    except Exception:
+        return False
 
 
 PREFIX = "^"
@@ -118,7 +157,33 @@ BROWSER_HEADERS = {
 
 gcnc_tasks = {}
 spam_tasks = {}
-active_monitors = {}
+CLIENTS = []
+GLOBAL_BLACKLIST_MODE = True  # Prevents unauthenticated swarm_roast amplification after restarts
+
+def _mark_seen(store_name: str, key, max_size: int = 300) -> bool:
+    """FIFO-bounded dedup (returns True once per key; never wipes current message.id mid-dispatch)."""
+    store = globals().setdefault(store_name, OrderedDict())
+    if key in store:
+        return False
+    store[key] = True
+    while len(store) > max_size:
+        store.popitem(last=False)
+    return True
+
+def _is_safe_public_url(raw_url: str) -> bool:
+    """Blocks SSRF/local-file access by allowing only public http(s) hosts."""
+    try:
+        parsed = urlparse(raw_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        infos = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        for _, _, _, _, sockaddr in infos:
+            ip = ipaddress.ip_address(sockaddr[0])
+            if not ip.is_global:
+                return False
+        return bool(infos)
+    except Exception:
+        return False
 
 
 class ForbidToken(discord.Client):
@@ -420,26 +485,46 @@ class ForbidToken(discord.Client):
             return
         command = parts[0].lower()
 
-        # 2. SECURITY WALL & SWARM ROAST ENGINE FOR UNAUTHORIZED USERS
+        # 2. SECURITY WALL & RATE-LIMITED ROAST (ZERO UNAUTHENTICATED AMPLIFICATION)
         if message.author.id != MAIN_OWNER and message.author.id not in AUTHORIZED_USERS:
-            if globals().get("GLOBAL_BLACKLIST_MODE", False) or message.author.id in globals().get("BLACKLISTED_USERS", set()):
+            if globals().get("GLOBAL_BLACKLIST_MODE", True) or message.author.id in globals().get("BLACKLISTED_USERS", set()):
+                return
+            if not _mark_seen("_ROAST_MSG_SEEN", message.id):
                 return
 
-            async def swarm_roast():
-                try:
-                    my_math_id = self.user.id % 8
-                    await asyncio.sleep((my_math_id * 0.15) + random.uniform(0.01, 0.05))
-                    roasts = [
-                        f"Nice try, <@{message.author.id}>. You don't have the keys to Forbid Bots whip. 💀",
-                        f"Bro really thought he could use FORB1D's Bot commands. Stay down, <@{message.author.id}>. 😂",
-                        f"Access denied, <@{message.author.id}>. Go make your own script instead of using Forbid Bot kiddo. 🤡",
-                        f"Who let this random <@{message.author.id}> try to run Forbid Bot commands? Get lost. ☠️"
-                    ]
-                    await message.channel.send(random.choice(roasts))
-                except Exception as e:
-                    print(f"⚠️ Swarm roast failed for {self.user.name}: {e}", flush=True)
+            _roast_cd = globals().setdefault("_ROAST_COOLDOWN", OrderedDict())
+            now_m = time.monotonic()
+            if now_m - _roast_cd.get(message.author.id, 0.0) < 30.0:
+                return
+            _roast_cd[message.author.id] = now_m
+            _roast_cd.move_to_end(message.author.id)
+            while len(_roast_cd) > 500:
+                _roast_cd.popitem(last=False)
 
-            asyncio.create_task(swarm_roast())
+            roasts = [
+                f"Nice try, <@{message.author.id}>. You don't have the keys to Forbid Bots whip. 💀",
+                f"Bro really thought he could use FORB1D's Bot commands. Stay down, <@{message.author.id}>. 😂",
+                f"Access denied, <@{message.author.id}>. Go make your own script instead of using Forbid Bot kiddo. 🤡",
+                f"Who let this random <@{message.author.id}> try to run Forbid Bot commands? Get lost. ☠️",
+            ]
+            try:
+                await message.channel.send(random.choice(roasts))
+            except Exception:
+                pass
+            return
+
+        # 3. OWNER-ONLY GATE FOR DESTRUCTIVE / ACCOUNT-LEVEL COMMANDS
+        _OWNER_ONLY = {
+            "lock", "unlock", "grant", "ungrant", "blacklist", "unblacklist",
+            "unplay", "shutdown", "kill", "reset", "antiratelimit",
+            "serverjoin", "serverleave", "gcleave", "gcleaveall", "gcremoveall", "gcjoin",
+        }
+        if command in _OWNER_ONLY and message.author.id != MAIN_OWNER:
+            if _mark_seen("_OWNER_DENY_SEEN", message.id):
+                try:
+                    await message.channel.send("❌ Access Denied: Main Owner only.")
+                except Exception:
+                    pass
             return
 
         print(f"⚡ [{self.user.name}] executing '{command}' for {message.author.name}", flush=True)
@@ -448,63 +533,135 @@ class ForbidToken(discord.Client):
                 
 
         if command == "ping":
-            if not isinstance(message.channel, discord.DMChannel):
-                try: await message.delete()
-                except: pass
+            # Usage: ^ping (all bots)  OR  ^ping @bot (precision check)
+            if message.mentions and self.user not in message.mentions:
+                return
 
-            # Private memory for each alt so they don't overwrite each other
-            if not hasattr(self, 'active_monitors'):
-                self.active_monitors = {}
-            if not hasattr(self, 'active_ping_tasks'):
-                self.active_ping_tasks = {}
+            channel_id = message.channel.id
 
-            msg = await message.channel.send("`[!] FORB1D🔥 // INITIALIZING...`")
-            self.active_monitors[message.channel.id] = msg
-            
-            # The background thread so the bot doesn't freeze and can hear unping
-            async def ping_loop(channel_id, target_msg):
+            # Delete command message once cleanly (prevents all bots racing to delete it)
+            if not isinstance(message.channel, discord.DMChannel) and _mark_seen("_PING_DEL_SEEN", message.id):
                 try:
-                    while hasattr(self, 'active_monitors') and self.active_monitors.get(channel_id) == target_msg:
-                        latency = round(self.latency * 1000)
+                    await message.delete()
+                except Exception:
+                    pass
+
+            if not hasattr(self, "active_monitors"):
+                self.active_monitors = {}
+            if not hasattr(self, "active_ping_tasks"):
+                self.active_ping_tasks = {}
+            if not hasattr(self, "active_ping_deadlines"):
+                self.active_ping_deadlines = {}
+
+            # Anti-duplicate guard: if THIS bot already has a live ping panel here, just refresh its 2-min timer
+            existing_task = self.active_ping_tasks.get(channel_id)
+            if existing_task is not None and not existing_task.done() and channel_id in self.active_monitors:
+                self.active_ping_deadlines[channel_id] = time.monotonic() + 120.0
+                return
+
+            # Light stagger so all bots post cleanly without triggering channel 429s
+            try:
+                my_idx = ACTIVE_SWARM.index(self.user.id)
+            except ValueError:
+                my_idx = self.user.id % 8
+            if not message.mentions:
+                await asyncio.sleep((my_idx % 12) * 0.25)
+
+            if globals().get("SWARM_LOCKED") or self.is_closed():
+                return
+
+            # Re-check after stagger sleep in case another ^ping arrived while staggered
+            existing_task = self.active_ping_tasks.get(channel_id)
+            if existing_task is not None and not existing_task.done() and channel_id in self.active_monitors:
+                self.active_ping_deadlines[channel_id] = time.monotonic() + 120.0
+                return
+
+            try:
+                msg = await message.channel.send(f"`[!] FORB1D🔥 // {self.user.name} INITIALIZING...`")
+            except Exception:
+                return
+
+            self.active_monitors[channel_id] = msg
+            self.active_ping_deadlines[channel_id] = time.monotonic() + 120.0
+
+            async def ping_loop(ch_id, target_msg):
+                timed_out = False
+                try:
+                    while (
+                        not self.is_closed()
+                        and not globals().get("SWARM_LOCKED")
+                        and self.active_monitors.get(ch_id) == target_msg
+                    ):
+                        rem = self.active_ping_deadlines.get(ch_id, 0.0) - time.monotonic()
+                        if rem <= 0:
+                            timed_out = True
+                            break
+
+                        latency = round(self.latency * 1000) if math.isfinite(self.latency) else 0
                         status_emoji = "🟢" if latency < 50 else "🟡" if latency < 150 else "🔴"
                         status_text = "OPTIMAL" if latency < 50 else "STABLE" if latency < 150 else "LAGGY"
-                        
-                        await target_msg.edit(content=
-                            f"**FORB1D🔥 // SYSTEM PANEL**\n"
+
+                        await target_msg.edit(content=(
+                            f"**FORB1D🔥 // {self.user.name} PANEL**\n"
                             f"━━━━━━━━━━━━━━━━━━━━━━\n"
                             f"⚡ **GATEWAY:** `{latency}ms`\n"
                             f"{status_emoji} **STATUS:** `{status_text}`\n"
-                            f"🛠️ **INTERFACE:** `ACTIVE`\n"
+                            f"🛠️ **INTERFACE:** `ACTIVE` *(auto-stop {int(math.ceil(rem))}s)*\n"
                             f"━━━━━━━━━━━━━━━━━━━━━━\n"
                             f"Use `{PREFIX}unping` to terminate."
-                        )
-                        await asyncio.sleep(random.uniform(4.5, 5.5))
-                except: 
-                    if hasattr(self, 'active_monitors') and channel_id in self.active_monitors: 
-                        del self.active_monitors[channel_id]
+                        ))
+                        await asyncio.sleep(min(random.uniform(4.5, 5.5), max(0.5, rem)))
 
-            # Fire off the task
-            task = asyncio.create_task(ping_loop(message.channel.id, msg))
-            self.active_ping_tasks[message.channel.id] = task
+                    if timed_out and self.active_monitors.get(ch_id) == target_msg:
+                        try:
+                            await target_msg.edit(content=f"`[!] FORB1D🔥 // {self.user.name} AUTO-UNPING (2m TIMEOUT)...`")
+                            await asyncio.sleep(1.5)
+                            await target_msg.delete()
+                        except Exception:
+                            pass
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    pass
+                finally:
+                    if self.active_monitors.get(ch_id) == target_msg:
+                        self.active_monitors.pop(ch_id, None)
+                        self.active_ping_deadlines.pop(ch_id, None)
+                    cur_t = asyncio.current_task()
+                    if self.active_ping_tasks.get(ch_id) is cur_t:
+                        self.active_ping_tasks.pop(ch_id, None)
+
+            task = asyncio.create_task(ping_loop(channel_id, msg), name=f"ping_{channel_id}_{self.user.id}")
+            self.active_ping_tasks[channel_id] = task
 
         elif command == "unping":
-            if not isinstance(message.channel, discord.DMChannel):
-                try: await message.delete()
-                except: pass
+            # Usage: ^unping (all bots)  OR  ^unping @bot (precision stop)
+            if message.mentions and self.user not in message.mentions:
+                return
 
-            if hasattr(self, 'active_monitors') and message.channel.id in self.active_monitors:
-                msg = self.active_monitors.pop(message.channel.id)
-                
-                # Kill the background loop instantly
-                if hasattr(self, 'active_ping_tasks') and message.channel.id in self.active_ping_tasks:
-                    task = self.active_ping_tasks.pop(message.channel.id)
-                    task.cancel()
+            channel_id = message.channel.id
+
+            if not isinstance(message.channel, discord.DMChannel) and _mark_seen("_PING_DEL_SEEN", message.id):
+                try:
+                    await message.delete()
+                except Exception:
+                    pass
+
+            if hasattr(self, "active_monitors") and channel_id in self.active_monitors:
+                msg = self.active_monitors.pop(channel_id)
+                if hasattr(self, "active_ping_deadlines"):
+                    self.active_ping_deadlines.pop(channel_id, None)
+
+                if hasattr(self, "active_ping_tasks") and channel_id in self.active_ping_tasks:
+                    task = self.active_ping_tasks.pop(channel_id)
+                    if not task.done():
+                        task.cancel()
 
                 try:
-                    await msg.edit(content="`[!] FORB1D🔥 // SHUTTING DOWN...`")
+                    await msg.edit(content=f"`[!] FORB1D🔥 // {self.user.name} SHUTTING DOWN...`")
                     await asyncio.sleep(1.5)
                     await msg.delete()
-                except:
+                except Exception:
                     pass
 
         elif command in ("sgcncall", "smartgcncall"):
@@ -512,14 +669,9 @@ class ForbidToken(discord.Client):
             if message.mentions and self.user not in message.mentions:
                 return
 
-            _sgcncall_seen = globals().setdefault("_SGCNCALL_MSG_SEEN", set())
-
             async def safe_send_once(text_content):
-                if message.id in _sgcncall_seen:
+                if not _mark_seen("_SGCNCALL_MSG_SEEN", message.id):
                     return
-                _sgcncall_seen.add(message.id)
-                if len(_sgcncall_seen) > 300:
-                    _sgcncall_seen.clear()
                 try:
                     await message.channel.send(text_content)
                 except Exception:
@@ -537,7 +689,7 @@ class ForbidToken(discord.Client):
 
             if not custom_text:
                 return await safe_send_once(
-                    f"❌ Error: You must include text for Smart Global GCNC!"
+                    "❌ Error: You must include text for Smart Global GCNC!"
                 )
 
             try:
@@ -582,7 +734,6 @@ class ForbidToken(discord.Client):
                 target_st["active"] = False
                 if _armed_map.get(self.user.id) == target_st.get("base_text"):
                     _armed_map.pop(self.user.id, None)
-                # Wake all sleeping tasks so nothing hangs waiting on an event
                 for _ev_key in ("sched_wake", "work_ready", "sweep_wake"):
                     _ev = target_st.get(_ev_key)
                     if _ev is not None:
@@ -601,13 +752,12 @@ class ForbidToken(discord.Client):
                     except Exception:
                         pass
 
-            # Cleanly shut down ANY previous sgcncall instance (even if already inactive after a 401)
+            # Cleanly shut down ANY previous sgcncall instance
             old_st = getattr(self, "_sgcncall_state", None)
             if old_st:
                 await _teardown_state(old_st)
                 self._sgcncall_state = None
 
-            # Rotating end-emojis (guaranteed <= 100 chars; pre-serialized to raw UTF-8 bytes ONCE)
             base_text = custom_text[:95].strip()
             emojis = ("💀", "👑", "⚡", "🔥", "☠️", "🔱", "💎", "💥", "🩸", "⚔️", "☢️", "☣️")
             payload_pool = []
@@ -616,7 +766,6 @@ class ForbidToken(discord.Client):
                 payload_pool.append((full_name, _j_dumps({"name": full_name})))
             valid_names = frozenset(name for name, _ in payload_pool)
 
-            # Authentic Discord client fingerprint headers (protects tokens over multi-day uptime)
             ultra_headers = dict(globals().get("BROWSER_HEADERS") or {})
             _http = getattr(self, "http", None)
             if "User-Agent" not in ultra_headers:
@@ -631,7 +780,6 @@ class ForbidToken(discord.Client):
             ultra_headers["Authorization"] = str(self.http.token)
             ultra_headers["Content-Type"] = "application/json"
 
-            # Dedicated isolated keep-alive pool (never collides with other commands; auto-rebuilt if dropped)
             def _build_session():
                 conn = aiohttp.TCPConnector(
                     limit=24,
@@ -647,7 +795,7 @@ class ForbidToken(discord.Client):
                 )
 
             worker_count = 20
-            RATE = 46.0  # Safe ceiling under Discord's 50 req/sec global cap (leaves 4/sec for heartbeats & commands)
+            RATE = 46.0
 
             state = {
                 "active": True,
@@ -656,20 +804,20 @@ class ForbidToken(discord.Client):
                 "valid_names": valid_names,
                 "payload_pool": payload_pool,
                 "session": _build_session(),
-                "p0_queue": deque(),       # Instant priority: opponent edits + brand-new GCs
-                "p1_queue": deque(),       # 2s safety sweep queue: existing + reconnect catch-up
+                "p0_queue": deque(),
+                "p1_queue": deque(),
                 "p0_set": set(),
                 "p1_set": set(),
-                "in_flight": {},           # gc_id -> start_ts (strictly 1 PATCH/GC; auto-evicted if stuck)
-                "dirty": set(),            # Opponent edited again while our PATCH was on the wire
-                "last_seen": {},           # gc_id -> latest raw gateway name
-                "gc_last_win": {},         # gc_id -> timestamp of our last 200 OK (prevents echo races)
-                "gc_emoji_idx": {},        # gc_id -> rotating emoji cursor
-                "retry_heap": [],          # (ready_monotonic_ts, priority, gc_id)
-                "gc_reset_at": {},         # gc_id -> bucket unlock timestamp
-                "gc_shared_streak": {},    # gc_id -> consecutive shared 429s
-                "dead_gcs": {},            # gc_id -> unblock_ts (blocks 400/403/404 invalid-request bans)
-                "one_way": 0.028,          # Live EWMA one-way latency
+                "in_flight": {},
+                "dirty": set(),
+                "last_seen": {},
+                "gc_last_win": {},
+                "gc_emoji_idx": {},
+                "retry_heap": [],
+                "gc_reset_at": {},
+                "gc_shared_streak": {},
+                "dead_gcs": {},
+                "one_way": 0.028,
                 "sched_wake": asyncio.Event(),
                 "work_ready": asyncio.Event(),
                 "sweep_wake": asyncio.Event(),
@@ -683,7 +831,13 @@ class ForbidToken(discord.Client):
             self._sgcncall_state = state
             _armed_map[self.user.id] = base_text
 
-            # Dual-layer 0ms gateway hook (raw WebSocket parser + dispatch fallback + READY reconnect sync)
+            # Synchronous atomic session getter: zero await inside so 20 workers can never leak duplicate sessions
+            def _get_sg_session():
+                if state["session"] is None or state["session"].closed:
+                    state["session"] = _build_session()
+                return state["session"]
+
+            # Dual-layer 0ms gateway hook
             if not getattr(self, "_sgcncall_hooked", False):
                 def _on_raw_gc(ev_name, data):
                     try:
@@ -692,7 +846,6 @@ class ForbidToken(discord.Client):
                             return
 
                         if ev_name == "READY":
-                            # Gateway reconnected after hours/days -> clear old timers & sweep immediately
                             st["gc_reset_at"].clear()
                             st["sweep_wake"].set()
                             return
@@ -717,14 +870,12 @@ class ForbidToken(discord.Client):
                             st["dirty"].discard(gc_id)
                             return
 
-                        # If re-added to a previously left/kicked GC, clear any old dead_gcs block immediately
                         if ev_name == "CHANNEL_CREATE":
                             st["dead_gcs"].pop(gc_id, None)
 
                         live_name = data.get("name") or ""
                         st["last_seen"][gc_id] = live_name
 
-                        # If our own rotating name landed, clear dirty flag and spend 0 requests
                         if live_name in st["valid_names"]:
                             st["dirty"].discard(gc_id)
                             return
@@ -733,7 +884,6 @@ class ForbidToken(discord.Client):
                         if now < st["dead_gcs"].get(gc_id, 0.0):
                             return
 
-                        # If our PATCH is currently in-flight on this GC, mark dirty for instant follow-up
                         if gc_id in st["in_flight"]:
                             st["dirty"].add(gc_id)
                             return
@@ -741,7 +891,6 @@ class ForbidToken(discord.Client):
                         if gc_id in st["p0_set"]:
                             return
 
-                        # Coordinate ONLY with bots currently armed with this exact base_text inside THIS GC
                         armed = globals().get("SGCNCALL_ARMED") or {}
                         same_armed = {bid for bid, txt in armed.items() if txt == st["base_text"]}
                         rank = 0
@@ -767,7 +916,6 @@ class ForbidToken(discord.Client):
                                 heapq.heappush(st["retry_heap"], (fire_at, 0, gc_id))
                                 st["sched_wake"].set()
                         elif len(st["retry_heap"]) < 8000:
-                            # Armed co-bot backup: fires tightly if Rank 0 gets rate-limited
                             delay = 0.28 + (rank - 1) * 0.22
                             st["p0_set"].add(gc_id)
                             heapq.heappush(st["retry_heap"], (now + delay, 0, gc_id))
@@ -788,7 +936,6 @@ class ForbidToken(discord.Client):
                                 return _wrapped
                             _parsers[_ev] = _make_p(_orig_fn, _ev)
 
-                # Always attach lightweight dispatch fallback (deduplicated via p0_set/in_flight)
                 _orig_dispatch = self.dispatch
 
                 def _fallback_dispatch(event, *args, **kwargs):
@@ -812,7 +959,6 @@ class ForbidToken(discord.Client):
                 self.dispatch = _fallback_dispatch
                 self._sgcncall_hooked = True
 
-            # Exact-sleep token bucket: 46/sec total, always reserves 10 instant tokens strictly for P0 opponent snipes
             bucket = {"tokens": RATE, "last": time.monotonic()}
 
             async def acquire_token(prio):
@@ -831,14 +977,14 @@ class ForbidToken(discord.Client):
                     await asyncio.sleep((min_needed - bucket["tokens"]) / RATE)
                 return False
 
-            # Pre-warm 6 parallel TLS sockets & measure live one-way RTT
             async def warm_sockets():
                 async def _ping():
                     try:
-                        if not state["active"] or state["session"].closed:
+                        if not state["active"]:
                             return
+                        active_sess = _get_sg_session()
                         t0 = time.monotonic()
-                        async with state["session"].get("https://discord.com/api/v9/gateway") as r:
+                        async with active_sess.get("https://discord.com/api/v9/gateway") as r:
                             await r.read()
                         rtt = time.monotonic() - t0
                         state["one_way"] = max(0.010, min(0.14, rtt * 0.45))
@@ -846,7 +992,6 @@ class ForbidToken(discord.Client):
                         pass
                 await asyncio.gather(*(_ping() for _ in range(6)), return_exceptions=True)
 
-            # Immortal high-precision timer scheduler
             async def retry_scheduler():
                 while state["active"] and not globals().get("SWARM_LOCKED"):
                     try:
@@ -883,7 +1028,6 @@ class ForbidToken(discord.Client):
                     except Exception:
                         await asyncio.sleep(0.1)
 
-            # Immortal 20x Sniper Workers (Strict 1-in-flight/GC + Full Keep-Alive Drain + Safe 400/401/Timeout Handling)
             async def sniper_worker():
                 pool = state["payload_pool"]
                 pool_len = len(pool)
@@ -930,7 +1074,6 @@ class ForbidToken(discord.Client):
                         if not await acquire_token(prio):
                             return
 
-                        # Atomic post-await guard: guarantees strictly 1 PATCH on the wire per GC
                         if gc_id in state["in_flight"]:
                             continue
                         live_gc = self.get_channel(gc_id)
@@ -942,26 +1085,22 @@ class ForbidToken(discord.Client):
                         state["in_flight"][gc_id] = time.monotonic()
                         url = f"https://discord.com/api/v9/channels/{gc_id}"
 
-                        # Pick next rotating emoji for this GC
                         e_idx = state["gc_emoji_idx"].get(gc_id, gc_id % pool_len)
                         sent_name, payload_bytes = pool[e_idx % pool_len]
                         state["gc_emoji_idx"][gc_id] = (e_idx + 1) % pool_len
 
                         try:
-                            # 2 attempts: attempt 2 only fires on a dropped idle keep-alive socket (0ms retry)
                             for _net_try in range(2):
                                 if not state["active"] or globals().get("SWARM_LOCKED"):
                                     return
-                                if state["session"].closed:
-                                    state["session"] = _build_session()
+                                active_sess = _get_sg_session()
                                 req_t0 = time.monotonic()
                                 try:
-                                    async with state["session"].patch(
+                                    async with active_sess.patch(
                                         url,
                                         data=payload_bytes,
                                         headers=ultra_headers,
                                     ) as resp:
-                                        # CRITICAL: Always drain body first so aiohttp reuses the hot TLS socket forever
                                         body_bytes = await resp.read()
                                         status = resp.status
                                         rtt = time.monotonic() - req_t0
@@ -1014,7 +1153,6 @@ class ForbidToken(discord.Client):
                                                 )
                                                 resume_at = state["global_pause_until"]
                                             elif scope == "shared":
-                                                # Opponent locked this GC bucket (safe from CF ban -> precision pre-fire)
                                                 state["shared_429"] += 1
                                                 streak = state["gc_shared_streak"].get(gc_id, 0) + 1
                                                 state["gc_shared_streak"][gc_id] = streak
@@ -1027,7 +1165,6 @@ class ForbidToken(discord.Client):
                                                     resume_at = now_resp + retry_after + 0.015
                                                 state["gc_reset_at"][gc_id] = now_resp + retry_after
                                             else:
-                                                # User-scoped 429 -> exact safe sleep so token lasts for days
                                                 state["user_429"] += 1
                                                 resume_at = now_resp + retry_after + 0.02
                                                 state["gc_reset_at"][gc_id] = resume_at
@@ -1040,18 +1177,15 @@ class ForbidToken(discord.Client):
                                             break
 
                                         elif status == 401:
-                                            # Full teardown: stops ALL 20 workers, sweeper, watchdog & closes session
                                             asyncio.create_task(_teardown_state(state))
                                             return
 
                                         elif status in (400, 403, 404):
-                                            # Blacklist bad/kicked/deleted GC 10 min (prevents 10k invalid-req bans)
                                             if len(state["dead_gcs"]) < 4000:
                                                 state["dead_gcs"][gc_id] = time.monotonic() + 600.0
                                             break
 
                                         else:
-                                            # 5xx transient server error -> safe delayed retry
                                             if gc_id not in state["p1_set"] and len(state["retry_heap"]) < 8000:
                                                 state["p1_set"].add(gc_id)
                                                 heapq.heappush(state["retry_heap"], (time.monotonic() + 2.0, 1, gc_id))
@@ -1059,8 +1193,7 @@ class ForbidToken(discord.Client):
                                             break
 
                                 except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError):
-                                    # Stale keep-alive socket drop or read timeout -> retry once immediately
-                                    if _net_try == 0 and state["active"] and not state["session"].closed:
+                                    if _net_try == 0 and state["active"]:
                                         continue
                                     if gc_id not in state["p0_set"] and len(state["retry_heap"]) < 8000:
                                         state["p0_set"].add(gc_id)
@@ -1098,7 +1231,6 @@ class ForbidToken(discord.Client):
                     except Exception:
                         await asyncio.sleep(0.1)
 
-            # Immortal 2-second sweeper (checks LIVE ch.name so NO opponent GC can ever survive)
             async def fast_sweeper():
                 v_names = state["valid_names"]
                 while state["active"] and not globals().get("SWARM_LOCKED"):
@@ -1118,12 +1250,10 @@ class ForbidToken(discord.Client):
                             if not isinstance(ch, discord.GroupChannel):
                                 continue
 
-                            # Authoritative check against live Discord cache
                             if (ch.name or "") in v_names:
                                 continue
 
                             gc_id = ch.id
-                            # Brief 0.8s grace period after our 200 OK so gateway echo lands cleanly
                             if now - state["gc_last_win"].get(gc_id, 0.0) < 0.8:
                                 continue
                             if gc_id in state["p0_set"] or gc_id in state["p1_set"] or gc_id in state["in_flight"]:
@@ -1156,7 +1286,6 @@ class ForbidToken(discord.Client):
                     except Exception:
                         await asyncio.sleep(1.0)
 
-            # Multi-day self-healing watchdog (flat RAM forever + auto-heals dead sessions/stuck locks)
             async def health_watchdog():
                 while state["active"] and not globals().get("SWARM_LOCKED"):
                     try:
@@ -1166,20 +1295,16 @@ class ForbidToken(discord.Client):
 
                         now = time.monotonic()
 
-                        # 1. Self-heal closed aiohttp session if network/OS ever killed it
-                        if state["session"].closed:
-                            state["session"] = _build_session()
+                        if state["session"] is None or state["session"].closed:
+                            _get_sg_session()
                             _wt = asyncio.create_task(warm_sockets(), name=f"sgcncall_{self.user.id}_rewarm")
                             state["tasks"].append(_wt)
-                            # Keep tasks list pruned of finished one-shot warm tasks
                             state["tasks"] = [t for t in state["tasks"] if not t.done()]
 
-                        # 2. Evict any impossible >12s stuck in_flight lock
                         stuck = [gid for gid, ts in list(state["in_flight"].items()) if now - ts > 12.0]
                         for gid in stuck:
                             state["in_flight"].pop(gid, None)
 
-                        # 3. Surgical memory pruning (keeps RAM completely flat across weeks of uptime)
                         live_ids = {ch.id for ch in list(self.private_channels) if isinstance(ch, discord.GroupChannel)}
                         state["dead_gcs"] = {k: v for k, v in state["dead_gcs"].items() if v > now}
                         state["gc_reset_at"] = {k: v for k, v in state["gc_reset_at"].items() if v > now}
@@ -1342,12 +1467,17 @@ class ForbidToken(discord.Client):
                 self._voice_lock = asyncio.Lock()
 
             if len(parts) < 2:
-                return await message.channel.send(
-                    f"❌ **{self.user.name}** Usage:\n"
-                    f"> `{PREFIX}song <query>`\n"
-                    f"> `{PREFIX}song @user <query>`\n"
-                    f"> `{PREFIX}song <channel_id or #channel> <query>`"
-                )
+                if _mark_seen("_SONG_ERR_SEEN", message.id):
+                    try:
+                        await message.channel.send(
+                            f"❌ Usage:\n"
+                            f"> `{PREFIX}song <query>`\n"
+                            f"> `{PREFIX}song @user <query>`\n"
+                            f"> `{PREFIX}song <channel_id or #channel> <query>`"
+                        )
+                    except Exception:
+                        pass
+                return
 
             # ============================================================
             # 1. PARSE TARGET + QUERY
@@ -1371,9 +1501,14 @@ class ForbidToken(discord.Client):
             else:
                 target_user = message.author
 
-            query = " ".join(query_parts).strip()
+            query = " ".join(query_parts).strip().strip("<>")
             if not query:
-                return await message.channel.send("❌ **FORB1D** // No song query provided.")
+                if _mark_seen("_SONG_ERR_SEEN", message.id):
+                    try:
+                        await message.channel.send("❌ **FORB1D** // No song query provided.")
+                    except Exception:
+                        pass
+                return
 
             # ============================================================
             # 2. RESOLVE TARGET CHANNEL ID (per-bot fallback supported)
@@ -1392,7 +1527,7 @@ class ForbidToken(discord.Client):
                         local_target_ch = message.channel.id
 
             # ============================================================
-            # 3. SHARED STATE (message.id-locked conductor — zero double-extracts)
+            # 3. SHARED STATE (atomic job snapshot + zero double-extracts)
             # ============================================================
             _G = globals()
             if '_FORB1D_SYNC' not in _G:
@@ -1401,13 +1536,9 @@ class ForbidToken(discord.Client):
                     'claimed_msg_id': None,
                     'ready_msg_id': None,
                     'failed_msg_id': None,
-                    'url': None,
-                    'title': None,
-                    'duration': 0,
-                    'drop_mono': 0.0,
-                    'target_ch': None,
                     'active': False,
                     'play_event': None,
+                    'job': None,
                     'lock': asyncio.Lock(),
                 }
             SYNC = _G['_FORB1D_SYNC']
@@ -1437,11 +1568,16 @@ class ForbidToken(discord.Client):
                     is_conductor = False
 
             # ============================================================
-            # 5. CONDUCTOR: EXTRACT ONCE + PUBLISH SHARED DROP STATE
+            # 5. CONDUCTOR: VALIDATE + EXTRACT ONCE + PUBLISH ATOMIC JOB
             # ============================================================
             if is_conductor:
-                msg = await message.channel.send(f"⏳ **FORB1D CONDUCTOR** // Extracting `{query}`...")
+                msg = await message.channel.send(f"⏳ **FORB1D CONDUCTOR** // Extracting `{query[:80]}`...")
                 try:
+                    # SSRF pre-check: if query contains a URI scheme (http/https/file/etc.), allow ONLY public http(s)
+                    if "://" in query or query.lower().startswith(("file:", "ftp:", "data:")):
+                        if not await asyncio.to_thread(_is_safe_public_url, query):
+                            raise ValueError("Blocked non-public or unsupported URL")
+
                     import yt_dlp as _yt_dlp
 
                     YTDL_OPTIONS = {
@@ -1469,6 +1605,11 @@ class ForbidToken(discord.Client):
                     audio_url = info.get('url')
                     if not audio_url:
                         raise ValueError("Missing audio stream URL")
+
+                    # SSRF post-check: verify the extracted stream URL resolves ONLY to public IPs
+                    if not await asyncio.to_thread(_is_safe_public_url, audio_url):
+                        raise ValueError("Blocked unsafe stream destination")
+
                     title = info.get('title', 'Unknown')
                     duration = info.get('duration', 0) or 0
 
@@ -1477,15 +1618,22 @@ class ForbidToken(discord.Client):
                     new_event = asyncio.Event()
                     drop_mono = time.monotonic() + DROP_LEAD
 
+                    job_snapshot = {
+                        'msg_id': cmd_msg_id,
+                        'epoch': new_epoch,
+                        'url': audio_url,
+                        'title': title,
+                        'duration': duration,
+                        'drop_mono': drop_mono,
+                        'target_ch': local_target_ch,
+                        'play_event': new_event,
+                    }
+
                     async with SYNC['lock']:
                         SYNC['epoch'] = new_epoch
-                        SYNC['url'] = audio_url
-                        SYNC['title'] = title
-                        SYNC['duration'] = duration
-                        SYNC['drop_mono'] = drop_mono
-                        SYNC['target_ch'] = local_target_ch
                         SYNC['active'] = True
                         SYNC['play_event'] = new_event
+                        SYNC['job'] = job_snapshot
                         SYNC['ready_msg_id'] = cmd_msg_id
 
                     async def _dropsetter(ep, ev, dp):
@@ -1506,10 +1654,12 @@ class ForbidToken(discord.Client):
                         f"> 🔊 `BRICKWALL LOUDNESS + PUNCH BASS`"
                     ))
                 except Exception as e:
+                    print(f"⚠️ [{self.user.name}] Song extract failed: {e}", flush=True)
                     async with SYNC['lock']:
                         SYNC['failed_msg_id'] = cmd_msg_id
+                    safe_reason = str(e) if isinstance(e, ValueError) else type(e).__name__
                     try:
-                        await msg.edit(content=f"❌ **FORB1D** // Extraction failed: `{e}`")
+                        await msg.edit(content=f"❌ **FORB1D** // Extraction failed: `{safe_reason}`")
                     except Exception:
                         pass
                     return
@@ -1522,20 +1672,24 @@ class ForbidToken(discord.Client):
                 while time.monotonic() < deadline:
                     if globals().get("SWARM_LOCKED") or SYNC['failed_msg_id'] == cmd_msg_id:
                         return
-                    if SYNC['ready_msg_id'] == cmd_msg_id and SYNC['url'] and SYNC['play_event']:
+                    if SYNC['ready_msg_id'] == cmd_msg_id and SYNC.get('job'):
                         break
                     await asyncio.sleep(0.05)
                 else:
                     return
 
             # ============================================================
-            # 7. LAUNCH BACKGROUND PLAYBACK TASK (NON-BLOCKING & CANCELLABLE)
+            # 7. ATOMIC JOB READ + BACKGROUND PLAYBACK TASK
             # ============================================================
-            audio_url = SYNC['url']
-            drop_mono = SYNC['drop_mono']
-            my_epoch = SYNC['epoch']
-            play_event = SYNC['play_event']
-            tgt_ch = SYNC['target_ch'] or local_target_ch
+            job = SYNC.get('job')
+            if not isinstance(job, dict) or job.get('msg_id') != cmd_msg_id:
+                return
+
+            audio_url = job['url']
+            drop_mono = job['drop_mono']
+            my_epoch = job['epoch']
+            play_event = job['play_event']
+            tgt_ch = job['target_ch'] or local_target_ch
 
             if drop_mono - time.monotonic() < 0.3:
                 return
@@ -1602,7 +1756,7 @@ class ForbidToken(discord.Client):
                 if not vc or not vc.is_connected() or SYNC['epoch'] != my_epoch:
                     return
 
-                # 2. Max-RMS Brickwall Loudness Filter (cuts headroom-wasting <45Hz mud, pushes punch + ear-peak mids into brickwall limiter)
+                # 2. Max-RMS Brickwall Loudness Filter + Protocol Whitelist (blocks file:// & local pipes)
                 LOUD_FILTER = (
                     "-vn -af "
                     "highpass=f=45,"
@@ -1615,6 +1769,7 @@ class ForbidToken(discord.Client):
                     "aresample=48000"
                 )
                 before_opts = (
+                    "-protocol_whitelist http,https,tcp,tls,crypto "
                     "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
                     "-fflags +nobuffer+flush_packets -flags low_delay "
                     "-probesize 32768 -analyzeduration 500000"
@@ -1688,7 +1843,7 @@ class ForbidToken(discord.Client):
                         pass
                     return
 
-                # 5. Infinite loop with clean failure ceiling (prevents infinite error spin if stream URL expires)
+                # 5. Infinite loop with clean failure ceiling
                 fail_streak = 0
                 try:
                     while (
@@ -1803,24 +1958,40 @@ class ForbidToken(discord.Client):
             if isinstance(_sync, dict) and _sync.get("active"):
                 _sync["active"] = False
                 _sync["epoch"] = _sync.get("epoch", 0) + 1
+                _sync["job"] = None
                 _ev = _sync.get("play_event")
                 if _ev is not None:
                     _ev.set()
 
             try:
-                await self.change_presence(activity=None, status=discord.Status.online)
+                await asyncio.wait_for(
+                    self.change_presence(activity=None, status=discord.Status.online),
+                    timeout=3.0,
+                )
                 self._last_presence_type = "cleared"
             except Exception:
                 pass
 
-            # 2. Kill ^ping loops on this bot
-            for _pt in list(getattr(self, "active_ping_tasks", {}).values()):
-                if hasattr(_pt, "done") and not _pt.done():
-                    _pt.cancel()
+            cur_task = asyncio.current_task()
+
+            # 2. Kill ^ping loops on this bot cleanly
+            _ping_tasks = [
+                _pt for _pt in list(getattr(self, "active_ping_tasks", {}).values())
+                if _pt is not cur_task and hasattr(_pt, "done") and not _pt.done()
+            ]
+            for _pt in _ping_tasks:
+                _pt.cancel()
+            if _ping_tasks:
+                try:
+                    await asyncio.wait_for(asyncio.gather(*_ping_tasks, return_exceptions=True), timeout=2.0)
+                except Exception:
+                    pass
             if hasattr(self, "active_ping_tasks"):
                 self.active_ping_tasks.clear()
             if hasattr(self, "active_monitors"):
                 self.active_monitors.clear()
+            if hasattr(self, "active_ping_deadlines"):
+                self.active_ping_deadlines.clear()
 
             # 3. Cleanly tear down sgcncall (wakes events & awaits exit BEFORE closing its session)
             _armed = globals().get("SGCNCALL_ARMED")
@@ -1829,7 +2000,6 @@ class ForbidToken(discord.Client):
 
             _st = getattr(self, "_sgcncall_state", None)
             self._sgcncall_state = None
-            cur_task = asyncio.current_task()
 
             if isinstance(_st, dict):
                 _st["active"] = False
@@ -1845,7 +2015,10 @@ class ForbidToken(discord.Client):
                 for _t in _sg_tasks:
                     _t.cancel()
                 if _sg_tasks:
-                    await asyncio.gather(*_sg_tasks, return_exceptions=True)
+                    try:
+                        await asyncio.wait_for(asyncio.gather(*_sg_tasks, return_exceptions=True), timeout=3.0)
+                    except Exception:
+                        pass
 
                 for _k in (
                     "tasks", "p0_queue", "p1_queue", "p0_set", "p1_set",
@@ -1865,7 +2038,7 @@ class ForbidToken(discord.Client):
                         except Exception:
                             pass
 
-            # 4. Cancel ALL upgraded background tasks owned by this bot
+            # 4. Cancel ALL background tasks owned by this bot
             _my_uid = str(self.user.id)
             _exact_names = {
                 f"quest_{_my_uid}",
@@ -1890,6 +2063,8 @@ class ForbidToken(discord.Client):
                         f"quest_{_my_uid}_",
                         f"serverjoin_{_my_uid}_",
                         f"serverleave_{_my_uid}_",
+                        f"purge_{_my_uid}_",
+                        f"gcjoin_{_my_uid}_",
                     ))
                     or (
                         _tname.startswith(("cgcnc_", "gccreate_", "gccall_", "cms_", "spam_", "gcnc_", "arcade_"))
@@ -1900,18 +2075,24 @@ class ForbidToken(discord.Client):
                     _owned_cancelled.append(_task)
 
             if _owned_cancelled:
-                await asyncio.gather(*_owned_cancelled, return_exceptions=True)
+                try:
+                    await asyncio.wait_for(asyncio.gather(*_owned_cancelled, return_exceptions=True), timeout=3.0)
+                except Exception:
+                    pass
 
             # 5. Force-disconnect voice / kill FFmpeg (with ghost voice-state fallback)
             for _vc in list(self.voice_clients):
                 try:
                     if _vc.is_playing():
                         _vc.stop()
-                    await _vc.disconnect(force=True)
+                    await asyncio.wait_for(_vc.disconnect(force=True), timeout=4.0)
                 except Exception:
                     try:
                         if getattr(_vc, "guild", None) is not None:
-                            await _vc.guild.change_voice_state(channel=None)
+                            await asyncio.wait_for(
+                                _vc.guild.change_voice_state(channel=None),
+                                timeout=3.0,
+                            )
                     except Exception:
                         pass
 
@@ -1934,14 +2115,8 @@ class ForbidToken(discord.Client):
             if _conn is not None and getattr(_conn, "_messages", None) is not None:
                 _conn._messages.clear()
 
-            # 7. Atomic 1-bot responder (works in ANY GC/DM even if ACTIVE_SWARM[0] isn't in this channel)
-            _lock_seen = globals().setdefault("_LOCK_CMD_SEEN", set())
-            if message.id not in _lock_seen:
-                _lock_seen.add(message.id)
-                if len(_lock_seen) > 300:
-                    _lock_seen.clear()
-
-                # Wait briefly so all co-bots finish tearing down before global sweep & RAM trim
+            # 7. Atomic FIFO 1-bot responder (works even if Bot #0 isn't in this channel)
+            if _mark_seen("_LOCK_CMD_SEEN", message.id):
                 await asyncio.sleep(0.8)
 
                 for _reg in (gcnc_tasks, spam_tasks, globals().get("quest_tasks")):
@@ -1967,12 +2142,14 @@ class ForbidToken(discord.Client):
                 except Exception:
                     pass
 
-                # Uses globals()["gc"] so it never crashes even if a local var shadows gc elsewhere
                 _g_gc = globals().get("gc")
                 if _g_gc is not None:
                     _g_gc.collect()
                 try:
-                    ctypes.CDLL("libc.so.6").malloc_trim(0)
+                    _libc = ctypes.CDLL("libc.so.6")
+                    _libc.malloc_trim.argtypes = [ctypes.c_size_t]
+                    _libc.malloc_trim.restype = ctypes.c_int
+                    _libc.malloc_trim(0)
                 except Exception:
                     pass
             return
@@ -3295,11 +3472,10 @@ class ForbidToken(discord.Client):
             if mode == "on":
                 self._gov_active = True
                 if not getattr(self, "_gov_patched", False):
-                    if "SWARM_GOV_SEM" not in globals():
-                        globals()["SWARM_GOV_SEM"] = asyncio.Semaphore(4)
+                    gov_sem = globals().setdefault("SWARM_GOV_SEM", asyncio.Semaphore(4))
 
-                    async def throttled_request(*args, **kwargs):
-                        async with globals()["SWARM_GOV_SEM"]:
+                    async def throttled_request(*args, _sem=gov_sem, **kwargs):
+                        async with _sem:
                             await asyncio.sleep(0.12)
                             return await self._original_request(*args, **kwargs)
 
@@ -3314,28 +3490,45 @@ class ForbidToken(discord.Client):
                 await message.channel.send(f"⚠️ FORB1D🔥 **{self.user.name}** disengaged Governor. Max socket speed restored.")
 
         elif command in ("shutdown", "kill"):
-            _sd_seen = globals().setdefault("_SHUTDOWN_CMD_SEEN", set())
-            if message.id in _sd_seen:
-                return
-            _sd_seen.add(message.id)
-            if len(_sd_seen) > 100:
-                _sd_seen.clear()
-
-            if message.author.id != MAIN_OWNER:
-                try:
-                    await message.channel.send("❌ Access Denied: Only the main owner can shut down the network.")
-                except Exception:
-                    pass
+            if message.author.id != MAIN_OWNER or not _mark_seen("_SHUTDOWN_CMD_SEEN", message.id, 100):
                 return
 
+            globals()["SWARM_LOCKED"] = True
+            globals()["ARCADE_KILL_SWITCH"] = True
+
             try:
-                await message.channel.send(f"💀 **FORB1D🔥** Shutting down entire network (`{len(ACTIVE_SWARM) or 1}` nodes) cleanly...")
+                await message.channel.send(
+                    f"💀 **FORB1D🔥** Gracefully shutting down `{len(CLIENTS) or 1}` node(s)..."
+                )
             except Exception:
                 pass
+
+            # Stop all voice clients & FFmpeg subprocesses across every node first
+            for c in list(CLIENTS):
+                c.loud_active = False
+                c.song_active = False
+                c._loud_epoch = getattr(c, "_loud_epoch", 0) + 1
+                c.stop_rgb_task()
+                for vc in list(c.voice_clients):
+                    try:
+                        if vc.is_playing():
+                            vc.stop()
+                        await asyncio.wait_for(vc.disconnect(force=True), timeout=2.0)
+                    except Exception:
+                        pass
+
+            # Close every client's WebSocket & aiohttp sessions cleanly
             try:
-                await asyncio.wait_for(self.close(), timeout=5.0)
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        *(c.close() for c in list(CLIENTS) if not c.is_closed()),
+                        return_exceptions=True,
+                    ),
+                    timeout=8.0,
+                )
             except Exception:
                 pass
+
             os._exit(0)
             
 
@@ -3858,56 +4051,83 @@ class ForbidToken(discord.Client):
             # Usage: ^purge @bot <amount>
             if not message.mentions or self.user not in message.mentions:
                 return
-            
-            parts = message.content.split()
+
             if len(parts) < 3:
-                return await message.channel.send(f"❌ **{self.user.name}** Usage: `^purge @bot <amount>`")
-            
+                return await message.channel.send(f"❌ **{self.user.name}** Usage: `{PREFIX}purge @bot <amount>`")
+
             try:
-                amount = int(parts[-1])
+                amount = max(1, min(int(parts[-1]), 200))
             except ValueError:
                 return
-            
-            # Wipe the command message for stealth
+
             try:
                 await message.delete()
             except Exception:
                 pass
-            
-            deleted = 0
-            # Scan channel history for messages sent specifically by THIS bot node
-            async for msg in message.channel.history(limit=200):
-                if msg.author.id == self.user.id and deleted < amount:
-                    try:
-                        await msg.delete()
-                        deleted += 1
-                        # 0.4s buffer prevents individual delete rate limits
-                        await asyncio.sleep(0.4)
-                    except Exception:
-                        pass
-                if deleted >= amount:
-                    break
+
+            async def _purge_runner():
+                deleted = 0
+                try:
+                    async for msg in message.channel.history(limit=200):
+                        if globals().get("SWARM_LOCKED") or self.is_closed() or deleted >= amount:
+                            break
+                        if msg.author.id == self.user.id:
+                            try:
+                                await msg.delete()
+                                deleted += 1
+                                await asyncio.sleep(0.4)
+                            except Exception:
+                                pass
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    pass
+
+            asyncio.create_task(_purge_runner(), name=f"purge_{self.user.id}_{message.id}")
 
         elif command == "say":
             # Usage: ^say @bot <text>
             if not message.mentions or self.user not in message.mentions:
                 return
-            
-            parts = message.content.split(maxsplit=2)
-            if len(parts) < 3:
-                return await message.channel.send(f"❌ **{self.user.name}** Usage: `^say @bot <text>`")
-            
-            text_to_say = parts[2]
-            
-            # Wipe the command message instantly
+
+            raw_text = message.content[len(PREFIX) + len(parts[0]):].strip()
+            for _m in message.mentions:
+                raw_text = raw_text.replace(f"<@{_m.id}>", "").replace(f"<@!{_m.id}>", "")
+            text_to_say = raw_text.strip()
+
+            if not text_to_say:
+                return await message.channel.send(f"❌ **{self.user.name}** Usage: `{PREFIX}say @bot <text>`")
+
             try:
                 await message.delete()
             except Exception:
                 pass
-            
-            # The targeted bot speaks
-            await message.channel.send(text_to_say)
 
+            try:
+                await message.channel.send(
+                    text_to_say[:2000],
+                    allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
+                )
+            except Exception:
+                pass
+
+        elif command == "say":
+            if not message.mentions or self.user not in message.mentions:
+                return
+            raw_text = message.content[len(PREFIX) + len(parts[0]):].strip()
+            for _m in message.mentions:
+                raw_text = raw_text.replace(f"<@{_m.id}>", "").replace(f"<@!{_m.id}>", "")
+            text_to_say = raw_text.strip()
+            if not text_to_say:
+                return await message.channel.send(f"❌ **{self.user.name}** Usage: `{PREFIX}say @bot <text>`")
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            await message.channel.send(
+                text_to_say[:2000],
+                allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
+            )
         elif command == "recon":
             # Usage: ^recon @user  OR  ^recon <user_id>
             # Atomic 1-bot execution per message (stops 19 bots from dropping 19 identical trace panels)
@@ -5331,11 +5551,7 @@ class ForbidToken(discord.Client):
         elif command == "reset":
             # Usage: ^reset — Full multi-node in-memory purge, task teardown, socket recycle & Linux RAM trim
             if message.author.id != MAIN_OWNER and message.author.id not in AUTHORIZED_USERS:
-                _deny_seen = globals().setdefault("_RESET_DENY_SEEN", set())
-                if message.id not in _deny_seen:
-                    _deny_seen.add(message.id)
-                    if len(_deny_seen) > 200:
-                        _deny_seen.clear()
+                if _mark_seen("_RESET_DENY_SEEN", message.id, 200):
                     try:
                         await message.channel.send(
                             f"❌ **{self.user.name}** Access Denied: You cannot reset the network."
@@ -5344,22 +5560,18 @@ class ForbidToken(discord.Client):
                         pass
                 return
 
-            # Atomic per-message UI reporter election (works in ANY DM/GC even if ACTIVE_SWARM[0] isn't present)
-            _reset_seen = globals().setdefault("_RESET_CMD_SEEN", set())
-            _reset_stats = globals().setdefault("_RESET_STATS", {})
-            is_ui_reporter = message.id not in _reset_seen
+            # Atomic FIFO per-message UI reporter election (works even if Bot #0 isn't in this channel)
+            _reset_stats = globals().setdefault("_RESET_STATS", OrderedDict())
+            is_ui_reporter = _mark_seen("_RESET_CMD_SEEN", message.id)
             if is_ui_reporter:
-                _reset_seen.add(message.id)
-                if len(_reset_seen) > 300:
-                    _reset_seen.clear()
-                if len(_reset_stats) > 50:
-                    _reset_stats.clear()
                 _reset_stats[message.id] = {
                     "nodes": 0,
                     "tasks": 0,
                     "vcs": 0,
                     "sessions": 0,
                 }
+                while len(_reset_stats) > 50:
+                    _reset_stats.popitem(last=False)
 
             progress_msg = None
             if is_ui_reporter:
@@ -5410,9 +5622,7 @@ class ForbidToken(discord.Client):
                 if isinstance(_sync, dict) and _sync.get("active"):
                     _sync["active"] = False
                     _sync["epoch"] = _sync.get("epoch", 0) + 1
-                    _sync["url"] = None
-                    _sync["title"] = None
-                    _sync["target_ch"] = None
+                    _sync["job"] = None
                     _sync_ev = _sync.get("play_event")
                     if _sync_ev is not None:
                         _sync_ev.set()
@@ -5509,6 +5719,8 @@ class ForbidToken(discord.Client):
                     f"quest_{_my_uid}_",
                     f"serverjoin_{_my_uid}_",
                     f"serverleave_{_my_uid}_",
+                    f"purge_{_my_uid}_",
+                    f"gcjoin_{_my_uid}_",
                 )
                 _shared_prefixes = (
                     "spam_", "roast_", "gcnc_", "cgcnc_",
@@ -5650,6 +5862,7 @@ class ForbidToken(discord.Client):
                         "gccall_", "cms_", "quest_", "song_", "loud_",
                         "rgbstream_", "arcade_", "serverjoin_", "serverleave_",
                         "gcleave_", "gcleaveall_", "gcremoveall_",
+                        "purge_", "gcjoin_",
                     )
                     for _task in asyncio.all_tasks():
                         if _task is cur_task or _task.done():
@@ -5665,7 +5878,7 @@ class ForbidToken(discord.Client):
                         except Exception:
                             pass
 
-                    # 4C. Wipe global target tables & ALL transient dedup/resolve caches (preserves ACTIVE_SWARM, AUTHORIZED_USERS, BLACKLIST)
+                    # 4C. Wipe global target tables & ALL transient dedup/resolve caches (preserves ACTIVE_SWARM, AUTHORIZED_USERS, BLACKLIST, SWARM_GOV_SEM)
                     for _global_name in (
                         "SLIDE_TARGETS",
                         "SSPAM_TARGETS",
@@ -5708,14 +5921,16 @@ class ForbidToken(discord.Client):
                         "_SHUTDOWN_CMD_SEEN",
                         "_LOCK_CMD_SEEN",
                         "_RESET_DENY_SEEN",
+                        "_ROAST_MSG_SEEN",
+                        "_ROAST_COOLDOWN",
+                        "_OWNER_DENY_SEEN",
+                        "_SONG_ERR_SEEN",
                         "_RPC_ASSET_CACHE",
                     ):
                         _obj = globals().get(_global_name)
                         if hasattr(_obj, "clear"):
                             _obj.clear()
 
-                    # Reset global rate-limit throttle & log timer
-                    globals().pop("SWARM_GOV_SEM", None)
                     globals()["global_last_log"] = 0.0
 
                     await _safe_edit(
@@ -5735,7 +5950,7 @@ class ForbidToken(discord.Client):
                     total_vcs = final_stats.get("vcs", 0)
                     total_sessions = final_stats.get("sessions", 0)
 
-                    # 4D. Run full GC via globals() (immune to local 'gc' variable shadowing) + Linux malloc_trim
+                    # 4D. Run full GC via globals() + Linux malloc_trim
                     _g_gc = globals().get("gc")
                     collected = _g_gc.collect() if _g_gc is not None else 0
                     try:
@@ -5767,7 +5982,7 @@ class ForbidToken(discord.Client):
                         globals()["ARCADE_KILL_SWITCH"] = False
                     await _safe_edit(
                         "⚡ **[ FORB1D CORE OVERRIDE ]** ⚡\n"
-                        f"> ❌ Status: `RESET INTERRUPTED: {str(e)[:60]}`"
+                        f"> ❌ Status: `RESET INTERRUPTED: {type(e).__name__}`"
                     )
 
         elif command == "gcspamall":
@@ -6262,59 +6477,78 @@ class ForbidToken(discord.Client):
         elif command == "gcjoin":
             # Usage: ^gcjoin <link> OR ^gcjoin @bot <link>
             if len(parts) < 2:
-                return await message.channel.send(f"❌ **{self.user.name}** Usage: `^gcjoin <link>` or `^gcjoin @bot <link>`")
-            
+                return await message.channel.send(
+                    f"❌ **{self.user.name}** Usage: `{PREFIX}gcjoin <link>` or `{PREFIX}gcjoin @bot <link>`"
+                )
+
             try:
-                # Regex pattern matching Discord group chat or invite links
                 invite_pattern = r"(?:https?://)?(?:www\.)?(?:discord\.gg|discord\.com/invite|dsc\.gg)/([a-zA-Z0-9-]+)"
                 match = re.search(invite_pattern, message.content)
-                
                 if match:
                     invite_code = match.group(1)
                 else:
-                    invite_code = parts[-1].split("/")[-1]
+                    invite_code = parts[-1].strip("<>").split("?")[0].rstrip("/").split("/")[-1].strip()
 
-                # Target locking check
+                if not invite_code:
+                    return await message.channel.send(f"❌ **{self.user.name}** Invalid invite link.")
+
                 if message.mentions:
                     if self.user not in message.mentions:
                         return
                     stagger = random.uniform(0.2, 1.0)
                 else:
-                    my_math_id = self.user.id % 8 
+                    my_math_id = self.user.id % 8
                     stagger = (my_math_id * 1.5) + random.uniform(0.5, 1.5)
-                
+
                 async def join_group_chat():
-                    await asyncio.sleep(stagger)
                     try:
-                        # Fetch the invite object
-                        invite = await self.fetch_invite(invite_code)
-                        
-                        # Validate if the target invite is actually a Group Chat
-                        if invite.guild is not None:
-                            await message.channel.send(f"❌ **{self.user.name}** Error: That is a server invite, not a Group Chat link! Use `^serverjoin` instead.")
+                        await asyncio.sleep(stagger)
+                        if globals().get("SWARM_LOCKED") or self.is_closed():
                             return
-                            
-                        # Accept the group chat invite
+
+                        invite = await self.fetch_invite(invite_code)
+
+                        if invite.guild is not None:
+                            await message.channel.send(
+                                f"❌ **{self.user.name}** Error: That is a server invite, not a Group Chat link! Use `{PREFIX}serverjoin` instead."
+                            )
+                            return
+
                         await invite.accept()
                         print(f"✅ [{self.user.name}] Successfully joined GC invite {invite_code}", flush=True)
                         await message.channel.send(f"✅ FORB1D🔥 Group Chat infiltrated by **{self.user.name}**.")
-                        
-                    except discord.NotFound:
-                        await message.channel.send(f"❌ **{self.user.name}** Error: Group chat invite is invalid or expired.")
-                    except discord.HTTPException as e:
-                        # Status 400/403 often indicates the group chat is full or unavailable
-                        if e.status == 400 or "maximum number of members" in str(e).lower():
-                            await message.channel.send(f"⚠️ **{self.user.name}** Failed: Group chat is completely **filled** or unavailable.")
-                        else:
-                            await message.channel.send(f"❌ Breach failed for **{self.user.name}**: {e}")
-                    except Exception as e:
-                        await message.channel.send(f"❌ Error for **{self.user.name}**: {e}")
 
-                asyncio.create_task(join_group_chat())
+                    except asyncio.CancelledError:
+                        return
+                    except discord.NotFound:
+                        try:
+                            await message.channel.send(
+                                f"❌ **{self.user.name}** Error: Group chat invite is invalid or expired."
+                            )
+                        except Exception:
+                            pass
+                    except discord.HTTPException as e:
+                        print(f"❌ [{self.user.name}] GC join HTTP error: {e}", flush=True)
+                        try:
+                            if e.status == 400 or "maximum number of members" in str(e).lower():
+                                await message.channel.send(
+                                    f"⚠️ **{self.user.name}** Failed: Group chat is completely **filled** or unavailable."
+                                )
+                            else:
+                                await message.channel.send(f"❌ Breach failed for **{self.user.name}** (HTTP `{e.status}`).")
+                        except Exception:
+                            pass
+                    except Exception as e:
+                        print(f"❌ [{self.user.name}] GC join error: {e}", flush=True)
+                        try:
+                            await message.channel.send(f"❌ Error for **{self.user.name}**: `{type(e).__name__}`")
+                        except Exception:
+                            pass
+
+                asyncio.create_task(join_group_chat(), name=f"gcjoin_{self.user.id}_{message.id}")
 
             except Exception as e:
-                if self.user.id % 8 == 0:
-                    await message.channel.send(f"❌ Command Error: {e}")
+                print(f"❌ [{self.user.name}] gcjoin command error: {e}", flush=True)
                     
 
         
@@ -9050,13 +9284,12 @@ class ForbidToken(discord.Client):
 [ 🎯 TARGETING & SPAM OPS ]
 > ^loud @user           (Loud On User)
 > ^unloud               (Stop Loud)
-> ^autoreact @user 💀   (Reactors)
+> ^autoreact @user 💀  (Reactors)
 > ^unautoreact          (Remove Reactors)
 > ^unautoreact @user    (Unlock @user)
 > ^rs <text> <delay>    (Roast Spam)
 > ^cs <text> <delay>    (Custom Spam)
 > ^fs <text> <delay>    (Forward Spam)
-> ^sgcncall
 > ^sspam <text> @user1  (Fast Smart Spam)
 > ^unsspam @user        (Stop Smart Spam)
 > ^unspam               (Stop All Spam)
@@ -9110,20 +9343,20 @@ class ForbidToken(discord.Client):
 
         try:
             _libc = ctypes.CDLL("libc.so.6")
+            _libc.malloc_trim.argtypes = [ctypes.c_size_t]
+            _libc.malloc_trim.restype = ctypes.c_int
         except Exception:
             _libc = None
 
         def _trim_linux_ram():
             if _libc is not None:
                 try:
-                    # Forces Linux (Railway) to hand freed Python heap pages back to the container
                     _libc.malloc_trim(0)
                 except Exception:
                     pass
 
         while not self.is_closed():
             try:
-                # Zero-CPU sleep while locked; wakes immediately on ^unlock
                 if globals().get("SWARM_LOCKED"):
                     await unlock_event.wait()
                     continue
@@ -9132,11 +9365,9 @@ class ForbidToken(discord.Client):
                 if globals().get("SWARM_LOCKED") or self.is_closed():
                     continue
 
-                # Leader-only: runs ONCE every 10 mins instead of firing per bot
                 if ACTIVE_SWARM and self.user.id != ACTIVE_SWARM[0]:
                     continue
 
-                # Prune finished tasks & empty channel entries across registries
                 for _reg in (spam_tasks, gcnc_tasks, globals().get("quest_tasks")):
                     if not isinstance(_reg, dict):
                         continue
@@ -9201,28 +9432,29 @@ async def main():
     token_list = [t.strip() for t in raw_tokens.split(',') if t.strip()]
     print(f"⚡ Initializing multi-token array with {len(token_list)} targets...", flush=True)
 
-    async def safe_start(token, start_delay):
+    async def safe_start(token, start_delay, node_num):
         if start_delay > 0:
             await asyncio.sleep(start_delay)
         client = ForbidToken()
+        CLIENTS.append(client)
         try:
             await client.start(token)
         except Exception as e:
-            print(f"💀 DEAD TOKEN SKIPPED [{token[:10]}...]: {e}", flush=True)
+            print(f"💀 DEAD TOKEN SKIPPED [Node #{node_num}]: {type(e).__name__}", flush=True)
         finally:
+            if client in CLIENTS:
+                CLIENTS.remove(client)
             try:
                 if not client.is_closed():
                     await client.close()
             except Exception:
                 pass
 
-    # REAL staggered launch: each token actually connects start_delay seconds apart
     tasks = []
     cumulative_delay = 0.0
-    for i, token in enumerate(token_list):
-        tasks.append(asyncio.create_task(safe_start(token, cumulative_delay)))
-        if i < len(token_list) - 1:
-            # 1.5s spacing on FAST_BOOT stops simultaneous curl_cffi timeouts without slow boots
+    for i, token in enumerate(token_list, start=1):
+        tasks.append(asyncio.create_task(safe_start(token, cumulative_delay, i)))
+        if i < len(token_list):
             step = 1.5 if FAST_BOOT else (15.0 + random.uniform(1.0, 5.0))
             cumulative_delay += step
 
