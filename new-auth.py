@@ -68,6 +68,25 @@ def _load_bundled_opus():
 
 _load_bundled_opus()
 
+def _ensure_ffmpeg_on_path():
+    import shutil
+    if shutil.which("ffmpeg"):
+        return
+    try:
+        ff_exe = imageio_ffmpeg.get_ffmpeg_exe()
+        bin_dir = Path("/tmp/forb1d_bin")
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        link_path = bin_dir / "ffmpeg"
+        if not link_path.exists():
+            link_path.symlink_to(ff_exe)
+        os.environ["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
+        print(f"🎬 [ffmpeg] Linked onto PATH: {link_path}", flush=True)
+    except Exception as e:
+        print(f"⚠️ [ffmpeg] PATH link warning: {e}", flush=True)
+
+
+_ensure_ffmpeg_on_path()
+
 # 🔥 UVLOOP ENGINE
 if sys.platform != "win32":
     try:
@@ -635,6 +654,343 @@ class ForbidToken(discord.Client):
                     await msg.edit(content=f"`[!] FORB1D🔥 // {self.user.name} SHUTTING DOWN...`")
                     await asyncio.sleep(1.5)
                     await msg.delete()
+                except Exception:
+                    pass
+
+        elif command == "cam":
+            # Usage: ^cam <youtube_link or query>  |  ^cam @user <link>  |  ^cam @bot @user <link>  |  ^cam <vc_id> <link>
+            if not hasattr(self, '_voice_lock'):
+                self._voice_lock = asyncio.Lock()
+
+            mentioned_bots = [t for t in message.mentions if t.id in ACTIVE_SWARM or t == self.user]
+            if mentioned_bots and self.user not in mentioned_bots:
+                return
+
+            # Default to 1 node when no @bot is tagged (prevents 18x video CPU spike & zero audio echo)
+            if not mentioned_bots and not _mark_seen("_CAM_CMD_SEEN", message.id):
+                return
+
+            try:
+                from discord.ext.native_voice import FFmpegMediaSource as _NativeFFmpegMedia
+                from discord.ext.native_voice import VoiceClient as _NativeVoiceClient
+            except ImportError:
+                try:
+                    await message.channel.send(
+                        "❌ **FORB1D // MISSING MODULE** — Add `discord-native-voice` to `requirements.txt` and redeploy."
+                    )
+                except Exception:
+                    pass
+                return
+
+            bot_tokens = {f"<@{b.id}>" for b in mentioned_bots} | {f"<@!{b.id}>" for b in mentioned_bots}
+            clean_parts = [p for p in parts[1:] if p not in bot_tokens]
+            target_users = [t for t in message.mentions if t not in mentioned_bots]
+
+            if not clean_parts:
+                try:
+                    await message.channel.send(
+                        f"❌ Usage:\n"
+                        f"> `{PREFIX}cam <youtube link or query>`\n"
+                        f"> `{PREFIX}cam @user <youtube link or query>`\n"
+                        f"> `{PREFIX}cam @bot @user <youtube link or query>`"
+                    )
+                except Exception:
+                    pass
+                return
+
+            # 1. PARSE TARGET + VIDEO QUERY
+            target_user = None
+            target_channel = None
+            query_parts = list(clean_parts)
+
+            if target_users:
+                target_user = target_users[0]
+                u_set = {f"<@{target_user.id}>", f"<@!{target_user.id}>"}
+                query_parts = [p for p in clean_parts if p not in u_set]
+            elif clean_parts[0].startswith("<#") and clean_parts[0].endswith(">"):
+                inner = clean_parts[0][2:-1]
+                if inner.isdigit():
+                    target_channel = self.get_channel(int(inner))
+                query_parts = clean_parts[1:]
+            elif clean_parts[0].isdigit() and len(clean_parts[0]) >= 17:
+                target_channel = self.get_channel(int(clean_parts[0]))
+                query_parts = clean_parts[1:]
+            else:
+                target_user = message.author
+
+            query = " ".join(query_parts).strip().strip("<>")
+            if not query:
+                try:
+                    await message.channel.send("❌ **FORB1D** // No video link or query provided.")
+                except Exception:
+                    pass
+                return
+
+            # 2. RESOLVE VOICE CHANNEL
+            voice_channel = None
+            if target_channel and isinstance(target_channel, (discord.VoiceChannel, discord.GroupChannel)):
+                voice_channel = target_channel
+            elif target_user:
+                for guild in list(self.guilds):
+                    mem = guild.get_member(target_user.id)
+                    if mem and mem.voice and mem.voice.channel:
+                        voice_channel = mem.voice.channel
+                        break
+                if voice_channel is None and isinstance(message.channel, discord.GroupChannel):
+                    if target_user in getattr(message.channel, "recipients", []):
+                        voice_channel = message.channel
+
+            if voice_channel is None:
+                try:
+                    await message.channel.send(
+                        f"⚠️ **FORB1D // CAM LOCK FAILED** (**{self.user.name}**) — Target is not in a Voice Channel."
+                    )
+                except Exception:
+                    pass
+                return
+
+            # 3. STOP ANY PREVIOUS CAM / SONG / LOUD LOOP ON THIS BOT
+            self.loud_active = False
+            self.song_active = False
+            self.cam_active = False
+            self._loud_epoch = getattr(self, "_loud_epoch", 0) + 1
+            my_cam_epoch = getattr(self, "_cam_epoch", 0) + 1
+            self._cam_epoch = my_cam_epoch
+
+            cam_task_name = f"cam_{self.user.id}"
+            for _t in asyncio.all_tasks():
+                if _t.get_name() in (cam_task_name, f"song_{self.user.id}", f"loud_{self.user.id}") and not _t.done():
+                    _t.cancel()
+
+            status_msg = None
+            try:
+                status_msg = await message.channel.send(
+                    f"🎬 **FORB1D CAM ({self.user.name})** // Downloading clean video `{query[:70]}`..."
+                )
+            except Exception:
+                status_msg = None
+
+            async def _edit_cam(text):
+                if status_msg is not None:
+                    try:
+                        await status_msg.edit(content=text)
+                    except Exception:
+                        pass
+
+            # 4. BACKGROUND DOWNLOAD + CAMERA VIDEO/AUDIO LOOP (NO LOUD FILTER)
+            async def _cam_runner():
+                import base64 as _b64
+                import tempfile as _tmp
+                import yt_dlp as _yt_dlp
+
+                video_path = None
+                try:
+                    is_url = "://" in query or query.lower().startswith(("file:", "ftp:", "data:"))
+                    if is_url:
+                        if not await asyncio.to_thread(_is_safe_public_url, query):
+                            raise ValueError("Blocked non-public or unsupported URL")
+
+                    # Reuse persistent cookie file in /tmp so yt-dlp keeps refreshed cookies alive
+                    cookie_path = os.path.join(_tmp.gettempdir(), "forb1d_yt_cookies.txt")
+                    raw_b64_cookies = os.environ.get("YT_COOKIES", "").strip()
+                    if raw_b64_cookies and not os.path.isfile(cookie_path):
+                        try:
+                            with open(cookie_path, "wb") as _cf:
+                                _cf.write(_b64.b64decode(raw_b64_cookies))
+                        except Exception:
+                            pass
+
+                    out_tmpl = os.path.join(_tmp.gettempdir(), f"forb1d_cam_{self.user.id}_{my_cam_epoch}.%(ext)s")
+                    ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+
+                    def _download_video():
+                        opts = {
+                            'format': 'bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best',
+                            'merge_output_format': 'mp4',
+                            'outtmpl': out_tmpl,
+                            'noplaylist': True,
+                            'default_search': 'ytsearch1',
+                            'max_filesize': 80 * 1024 * 1024,  # 80 MB cap protects Railway disk/RAM
+                            'ffmpeg_location': ffmpeg_bin,
+                            'quiet': True,
+                            'no_warnings': True,
+                            'socket_timeout': 20,
+                        }
+                        try:
+                            import deno as _deno
+                            deno_bin = _deno.find_deno_bin()
+                            if deno_bin:
+                                opts['js_runtimes'] = {'deno': {'path': deno_bin}}
+                        except Exception:
+                            pass
+                        if os.path.isfile(cookie_path):
+                            opts['cookiefile'] = cookie_path
+
+                        with _yt_dlp.YoutubeDL(opts) as ydl:
+                            info = ydl.extract_info(query, download=True)
+                            if not info:
+                                raise ValueError("No video found")
+                            if 'entries' in info:
+                                entries = [e for e in (info.get('entries') or []) if e]
+                                if not entries:
+                                    raise ValueError("No video found")
+                                info = entries[0]
+                            path = ydl.prepare_filename(info)
+                            mp4_path = os.path.splitext(path)[0] + ".mp4"
+                            final_path = mp4_path if os.path.isfile(mp4_path) else path
+                            if not os.path.isfile(final_path):
+                                raise ValueError("Downloaded video file missing")
+                            return final_path, info.get("title", "Unknown"), info.get("duration", 0) or 0
+
+                    video_path, title, duration = await asyncio.to_thread(_download_video)
+
+                    if globals().get("SWARM_LOCKED") or getattr(self, "_cam_epoch", 0) != my_cam_epoch:
+                        return
+
+                    # Connect with native_voice VoiceClient + camera enabled (self_video=True)
+                    vc = None
+                    async with self._voice_lock:
+                        for existing in list(self.voice_clients):
+                            try:
+                                if existing.is_playing():
+                                    existing.stop()
+                                await existing.disconnect(force=True)
+                            except Exception:
+                                pass
+
+                        if not isinstance(voice_channel, discord.GroupChannel):
+                            try:
+                                await voice_channel.guild.change_voice_state(channel=None)
+                            except Exception:
+                                pass
+
+                        if isinstance(voice_channel, discord.GroupChannel):
+                            vc = await voice_channel.connect(
+                                cls=_NativeVoiceClient,
+                                self_video=True,
+                                timeout=15.0,
+                                reconnect=False,
+                            )
+                        else:
+                            vc = await voice_channel.connect(
+                                cls=_NativeVoiceClient,
+                                self_mute=False,
+                                self_deaf=True,
+                                self_video=True,
+                                timeout=15.0,
+                                reconnect=False,
+                            )
+
+                    if not vc or not vc.is_connected() or globals().get("SWARM_LOCKED") or getattr(self, "_cam_epoch", 0) != my_cam_epoch:
+                        return
+
+                    self.cam_active = True
+
+                    def _make_cam_src():
+                        return _NativeFFmpegMedia.from_file(
+                            video_path,
+                            "H264",
+                            width=1280,
+                            height=720,
+                            fps=30,
+                            bitrate=2_000_000,
+                        )
+
+                    vc.play(await asyncio.to_thread(_make_cam_src))
+
+                    mins, secs = divmod(int(duration), 60)
+                    await _edit_cam(
+                        f"📹 **FORB1D // LIVE CAM STREAMING**\n"
+                        f"> 🎬 **Video:** `{title}`\n"
+                        f"> ⏱️ `{mins}:{secs:02d}` | 🔊 `CLEAN ORIGINAL AUDIO (NO LOUD FILTER)`\n"
+                        f"> 🎥 **Feed:** `720p 30fps H.264 Camera` | 💀 Node: **{self.user.name}**\n"
+                        f"> Use `{PREFIX}uncam` to stop."
+                    )
+
+                    # Clean infinite loop from local /tmp MP4 (never expires, zero re-downloads)
+                    fail_streak = 0
+                    while (
+                        not self.is_closed()
+                        and not globals().get("SWARM_LOCKED")
+                        and getattr(self, "cam_active", False)
+                        and getattr(self, "_cam_epoch", 0) == my_cam_epoch
+                        and vc
+                        and vc.is_connected()
+                    ):
+                        if not vc.is_playing():
+                            try:
+                                nxt = await asyncio.to_thread(_make_cam_src)
+                                if not getattr(self, "cam_active", False) or getattr(self, "_cam_epoch", 0) != my_cam_epoch:
+                                    break
+                                vc.play(nxt)
+                                fail_streak = 0
+                            except Exception:
+                                fail_streak += 1
+                                if fail_streak >= 3:
+                                    return
+                                await asyncio.sleep(2.0)
+                                continue
+                        await asyncio.sleep(1.0)
+
+                except asyncio.CancelledError:
+                    return
+                except Exception as e:
+                    print(f"⚠️ [{self.user.name}] Cam stream error: {e}", flush=True)
+                    safe_err = str(e) if isinstance(e, ValueError) else type(e).__name__
+                    await _edit_cam(f"❌ **FORB1D CAM** // Failed: `{safe_err}`")
+                finally:
+                    self.cam_active = False
+                    if video_path and os.path.isfile(video_path):
+                        try:
+                            os.remove(video_path)
+                        except Exception:
+                            pass
+
+            asyncio.create_task(_cam_runner(), name=cam_task_name)
+
+        elif command == "uncam":
+            # Usage: ^uncam (all bots)  OR  ^uncam @bot (precision stop)
+            if message.mentions and self.user not in message.mentions:
+                return
+
+            self.cam_active = False
+            self._cam_epoch = getattr(self, "_cam_epoch", 0) + 1
+
+            stopped_task = False
+            cam_task_name = f"cam_{self.user.id}"
+            for _task in asyncio.all_tasks():
+                if _task.get_name() == cam_task_name and not _task.done():
+                    _task.cancel()
+                    stopped_task = True
+
+            disconnected = False
+            for vc in list(self.voice_clients):
+                try:
+                    if vc.is_playing():
+                        vc.stop()
+                    await vc.disconnect(force=True)
+                    disconnected = True
+                except Exception:
+                    try:
+                        if getattr(vc, "guild", None) is not None:
+                            await vc.guild.change_voice_state(channel=None)
+                            disconnected = True
+                    except Exception:
+                        pass
+
+            if disconnected or stopped_task:
+                try:
+                    await message.channel.send(
+                        f"🛑 **FORB1D // CAM STREAM TERMINATED**\n"
+                        f"🎥 Camera & audio offline | 💀 Node: **{self.user.name}**"
+                    )
+                except Exception:
+                    pass
+            elif message.mentions or (not ACTIVE_SWARM or self.user.id == ACTIVE_SWARM[0]):
+                try:
+                    await message.channel.send(
+                        f"⚠️ **FORB1D** // **{self.user.name}** has no active camera stream."
+                    )
                 except Exception:
                     pass
 
@@ -2049,10 +2405,12 @@ class ForbidToken(discord.Client):
             globals()["ARCADE_KILL_SWITCH"] = True
             get_swarm_unlock_event().clear()
 
-            # 1. Kill playback/RGB flags & disarm pending ^song sync drops BEFORE disconnecting voice
+            # 1. Kill playback/cam/RGB flags & disarm pending ^song sync drops BEFORE disconnecting voice
             self.loud_active = False
             self._loud_epoch = getattr(self, "_loud_epoch", 0) + 1
             self.song_active = False
+            self.cam_active = False
+            self._cam_epoch = getattr(self, "_cam_epoch", 0) + 1
             self.stop_rgb_task()
 
             _sync = globals().get("_FORB1D_SYNC")
@@ -2144,6 +2502,7 @@ class ForbidToken(discord.Client):
             _exact_names = {
                 f"quest_{_my_uid}",
                 f"song_{_my_uid}",
+                f"cam_{_my_uid}",
                 f"loud_{_my_uid}",
                 f"rgbstream_{_my_uid}",
                 f"gcncall_{_my_uid}",
@@ -2254,7 +2613,7 @@ class ForbidToken(discord.Client):
                 except Exception:
                     pass
             return
-
+            
         elif command == "unlock":
             # 🔓 WAKE UP PROTOCOL: Rebuild socket pool & wake background presence/cleaner loops
             if message.author.id != MAIN_OWNER:
@@ -3599,11 +3958,13 @@ class ForbidToken(discord.Client):
             except Exception:
                 pass
 
-            # Stop all voice clients & FFmpeg subprocesses across every node first
+            # Stop all voice clients, cam streams & FFmpeg subprocesses across every node first
             for c in list(CLIENTS):
                 c.loud_active = False
                 c.song_active = False
+                c.cam_active = False
                 c._loud_epoch = getattr(c, "_loud_epoch", 0) + 1
+                c._cam_epoch = getattr(c, "_cam_epoch", 0) + 1
                 c.stop_rgb_task()
                 for vc in list(c.voice_clients):
                     try:
@@ -5681,7 +6042,9 @@ class ForbidToken(discord.Client):
                 # =========================================================
                 self.loud_active = False
                 self.song_active = False
+                self.cam_active = False
                 self._loud_epoch = getattr(self, "_loud_epoch", 0) + 1
+                self._cam_epoch = getattr(self, "_cam_epoch", 0) + 1
                 self.custom_stream_active = False
                 self._last_presence_type = None
                 globals()["ARCADE_KILL_SWITCH"] = True
@@ -5733,7 +6096,6 @@ class ForbidToken(discord.Client):
                     self.active_ping_tasks.clear()
                 if hasattr(self, "active_monitors"):
                     self.active_monitors.clear()
-                
                 if hasattr(self, "active_ping_deadlines"):
                     self.active_ping_deadlines.clear()
 
@@ -5788,6 +6150,7 @@ class ForbidToken(discord.Client):
                 _exact_owned = {
                     f"quest_{_my_uid}",
                     f"song_{_my_uid}",
+                    f"cam_{_my_uid}",
                     f"loud_{_my_uid}",
                     f"rgbstream_{_my_uid}",
                     f"gcncall_{_my_uid}",
@@ -5941,7 +6304,7 @@ class ForbidToken(discord.Client):
                     _all_prefixes = (
                         "spam_", "roast_", "gcnc_", "cgcnc_", "forward_",
                         "gcspamall_", "gcncall_", "sgcncall_", "gccreate_",
-                        "gccall_", "cms_", "quest_", "song_", "loud_",
+                        "gccall_", "cms_", "quest_", "song_", "cam_", "loud_",
                         "rgbstream_", "arcade_", "serverjoin_", "serverleave_",
                         "gcleave_", "gcleaveall_", "gcremoveall_",
                         "purge_", "gcjoin_",
@@ -6003,6 +6366,7 @@ class ForbidToken(discord.Client):
                         "_SHUTDOWN_CMD_SEEN",
                         "_LOCK_CMD_SEEN",
                         "_PING_DEL_SEEN",
+                        "_CAM_CMD_SEEN",
                         "_RESET_DENY_SEEN",
                         "_ROAST_MSG_SEEN",
                         "_ROAST_COOLDOWN",
@@ -6067,7 +6431,7 @@ class ForbidToken(discord.Client):
                         "⚡ **[ FORB1D CORE OVERRIDE ]** ⚡\n"
                         f"> ❌ Status: `RESET INTERRUPTED: {type(e).__name__}`"
                     )
-
+                    
         elif command == "gcspamall":
             # Usage: ^gcspamall <text>  OR  ^gcspamall @bot <text>
             if message.mentions and self.user not in message.mentions:
@@ -9407,6 +9771,8 @@ class ForbidToken(discord.Client):
 > ^unlock               (Unlock Swarm)
 > ^song @user <music>   (Play Songs)
 > ^unsong               (Stop Songs)
+> ^cam @user <video>    (Cam Video)
+> ^uncam                (Stop Cam)
 
 ======================================
 ⚡ Powered by FORB1D🔥 Network ⚡
