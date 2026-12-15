@@ -157,33 +157,7 @@ BROWSER_HEADERS = {
 
 gcnc_tasks = {}
 spam_tasks = {}
-CLIENTS = []
-GLOBAL_BLACKLIST_MODE = True  # Prevents unauthenticated swarm_roast amplification after restarts
 
-def _mark_seen(store_name: str, key, max_size: int = 300) -> bool:
-    """FIFO-bounded dedup (returns True once per key; never wipes current message.id mid-dispatch)."""
-    store = globals().setdefault(store_name, OrderedDict())
-    if key in store:
-        return False
-    store[key] = True
-    while len(store) > max_size:
-        store.popitem(last=False)
-    return True
-
-def _is_safe_public_url(raw_url: str) -> bool:
-    """Blocks SSRF/local-file access by allowing only public http(s) hosts."""
-    try:
-        parsed = urlparse(raw_url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            return False
-        infos = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-        for _, _, _, _, sockaddr in infos:
-            ip = ipaddress.ip_address(sockaddr[0])
-            if not ip.is_global:
-                return False
-        return bool(infos)
-    except Exception:
-        return False
 
 
 class ForbidToken(discord.Client):
@@ -2158,20 +2132,15 @@ class ForbidToken(discord.Client):
             # 🔓 WAKE UP PROTOCOL: Rebuild socket pool & wake background presence/cleaner loops
             if message.author.id != MAIN_OWNER:
                 return
-
+        
             globals()["SWARM_LOCKED"] = False
             globals()["ARCADE_KILL_SWITCH"] = False
             self._last_presence_type = None
             self.ensure_raw_session()
             get_swarm_unlock_event().set()
-
+        
             # Atomic 1-bot confirmation (works in ANY GC/DM even if ACTIVE_SWARM[0] isn't present)
-            _lock_seen = globals().setdefault("_LOCK_CMD_SEEN", set())
-            if message.id not in _lock_seen:
-                _lock_seen.add(message.id)
-                if len(_lock_seen) > 300:
-                    _lock_seen.clear()
-
+            if _mark_seen("_LOCK_CMD_SEEN", message.id):
                 await asyncio.sleep(0.5)
                 try:
                     await message.delete()
@@ -4111,23 +4080,6 @@ class ForbidToken(discord.Client):
             except Exception:
                 pass
 
-        elif command == "say":
-            if not message.mentions or self.user not in message.mentions:
-                return
-            raw_text = message.content[len(PREFIX) + len(parts[0]):].strip()
-            for _m in message.mentions:
-                raw_text = raw_text.replace(f"<@{_m.id}>", "").replace(f"<@!{_m.id}>", "")
-            text_to_say = raw_text.strip()
-            if not text_to_say:
-                return await message.channel.send(f"❌ **{self.user.name}** Usage: `{PREFIX}say @bot <text>`")
-            try:
-                await message.delete()
-            except Exception:
-                pass
-            await message.channel.send(
-                text_to_say[:2000],
-                allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
-            )
         elif command == "recon":
             # Usage: ^recon @user  OR  ^recon <user_id>
             # Atomic 1-bot execution per message (stops 19 bots from dropping 19 identical trace panels)
@@ -5654,6 +5606,9 @@ class ForbidToken(discord.Client):
                     self.active_ping_tasks.clear()
                 if hasattr(self, "active_monitors"):
                     self.active_monitors.clear()
+                
+                if hasattr(self, "active_ping_deadlines"):
+                    self.active_ping_deadlines.clear()
 
                 # 2B. Cleanly tear down sgcncall (handles active AND stale/half-crashed states)
                 _armed = globals().get("SGCNCALL_ARMED")
@@ -5920,6 +5875,7 @@ class ForbidToken(discord.Client):
                         "_UNPLAY_CMD_SEEN",
                         "_SHUTDOWN_CMD_SEEN",
                         "_LOCK_CMD_SEEN",
+                        "_PING_DEL_SEEN",
                         "_RESET_DENY_SEEN",
                         "_ROAST_MSG_SEEN",
                         "_ROAST_COOLDOWN",
