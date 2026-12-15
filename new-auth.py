@@ -1596,11 +1596,6 @@ class ForbidToken(discord.Client):
                             'quiet': True,
                             'no_warnings': True,
                             'socket_timeout': 15,
-                            'extractor_args': {
-                                'youtube': {
-                                    'player_client': ['android_vr', 'ios', 'web'],
-                                }
-                            },
                         }
                         if cookie_path and os.path.isfile(cookie_path):
                             opts['cookiefile'] = cookie_path
@@ -1614,17 +1609,31 @@ class ForbidToken(discord.Client):
                             data = json.loads(r.read().decode("utf-8", errors="ignore"))
                             return (data.get("title") or "").strip()
 
+                    def _clean_sc_query(raw_title):
+                        # Strip (Official Video), [Lyrics], | Channel, etc. so SoundCloud actually matches
+                        cleaned = re.sub(r"[\(\[\{].*?[\)\]\}]", " ", raw_title)
+                        cleaned = cleaned.split("|")[0].split("//")[0]
+                        cleaned = re.sub(r"\b(official|video|audio|lyrics?|mv|hd|4k|full\s*song|ft\.?|feat\.?)\b", " ", cleaned, flags=re.I)
+                        cleaned = re.sub(r"[^\w\s-]", " ", cleaned)
+                        return " ".join(cleaned.split())
+
                     source_tag = "YOUTUBE" if is_youtube else "SOUNDCLOUD"
                     try:
                         info = await asyncio.to_thread(_extract_media, query)
                     except Exception as yt_err:
-                        # Automatic fallback: if YouTube blocks Railway's IP, grab title via oEmbed & pull from SoundCloud
+                        # Automatic fallback: grab YouTube title via oEmbed, clean it, and pull from SoundCloud
                         if is_youtube:
                             yt_title = await asyncio.to_thread(_yt_oembed_title, query)
                             if not yt_title:
                                 raise yt_err
+                            clean_q = _clean_sc_query(yt_title) or yt_title
                             source_tag = "YT ➔ SC FALLBACK"
-                            info = await asyncio.to_thread(_extract_media, f"scsearch1:{yt_title}")
+                            info = await asyncio.to_thread(_extract_media, f"scsearch3:{clean_q}")
+                            entries = [e for e in (info.get('entries') or []) if e] if isinstance(info, dict) else []
+                            if not entries:
+                                # Second try with just the first 4 words
+                                short_q = " ".join(clean_q.split()[:4])
+                                info = await asyncio.to_thread(_extract_media, f"scsearch3:{short_q}")
                         else:
                             raise yt_err
 
