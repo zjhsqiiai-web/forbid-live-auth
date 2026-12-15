@@ -9,4 +9,3 @@ imageio-ffmpeg
 av
 audioop-lts
 yt-dlp[default,deno]
-discord-native-voice>=0.1.1
