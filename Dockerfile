@@ -21,7 +21,9 @@ COPY . .
 ENV SODIUM_INSTALL=system
 
 # Install Python dependencies
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && pip install --no-cache-dir --no-deps "discord-native-voice>=0.1.1"
+
 
 # Start the bot
 CMD ["python", "new-auth.py"]
