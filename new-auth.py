@@ -1590,19 +1590,22 @@ class ForbidToken(discord.Client):
 
                     def _extract_media(target_query):
                         opts = {
-                            'format': 'bestaudio/best/bestaudio*',
+                            'format': 'bestaudio/best',
                             'noplaylist': True,
                             'default_search': 'scsearch',
                             'quiet': True,
                             'no_warnings': True,
                             'socket_timeout': 15,
-                            'extractor_args': {
-                                'youtube': {
-                                    # tv & web_safari work with cookies and return playable audio without needing Node/Deno
-                                    'player_client': ['tv', 'web_safari', 'web'],
-                                }
-                            },
                         }
+                        # Wire up pip-installed Deno so yt-dlp solves YouTube's JS challenge with cookies
+                        try:
+                            import deno as _deno
+                            deno_bin = _deno.find_deno_bin()
+                            if deno_bin:
+                                opts['js_runtimes'] = {'deno': {'path': deno_bin}}
+                        except Exception:
+                            pass
+
                         if cookie_path and os.path.isfile(cookie_path):
                             opts['cookiefile'] = cookie_path
                         with _yt_dlp.YoutubeDL(opts) as ydl:
