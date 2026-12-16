@@ -2800,22 +2800,18 @@ class ForbidToken(discord.Client):
         
 
         elif command == "lock":
-            # 🛑 GHOST PROTOCOL: Stay visibly online, kill ALL loops/voice/sockets & trim Railway RAM
+            # 🛑 GHOST PROTOCOL: Instantly kill ALL streams (cam + purple presence), voice, loops & trim RAM across every node
             if message.author.id != MAIN_OWNER:
+                return
+
+            if not _mark_seen("_LOCK_CMD_SEEN", message.id):
                 return
 
             globals()["SWARM_LOCKED"] = True
             globals()["ARCADE_KILL_SWITCH"] = True
             get_swarm_unlock_event().clear()
 
-            # 1. Kill playback/cam/RGB flags & disarm pending ^song sync drops BEFORE disconnecting voice
-            self.loud_active = False
-            self._loud_epoch = getattr(self, "_loud_epoch", 0) + 1
-            self.song_active = False
-            self.cam_active = False
-            self._cam_epoch = getattr(self, "_cam_epoch", 0) + 1
-            self.stop_rgb_task()
-
+            # Disarm shared ^song sync drop immediately
             _sync = globals().get("_FORB1D_SYNC")
             if isinstance(_sync, dict) and _sync.get("active"):
                 _sync["active"] = False
@@ -2825,223 +2821,286 @@ class ForbidToken(discord.Client):
                 if _ev is not None:
                     _ev.set()
 
-            try:
-                await asyncio.wait_for(
-                    self.change_presence(activity=None, status=discord.Status.online),
-                    timeout=3.0,
-                )
-                self._last_presence_type = "cleared"
-            except Exception:
-                pass
-
             cur_task = asyncio.current_task()
+            all_nodes = list(CLIENTS) if self in CLIENTS else [self] + list(CLIENTS)
 
-            # 2. Kill ^ping loops on this bot cleanly
-            _ping_tasks = [
-                _pt for _pt in list(getattr(self, "active_ping_tasks", {}).values())
-                if _pt is not cur_task and hasattr(_pt, "done") and not _pt.done()
-            ]
-            for _pt in _ping_tasks:
-                _pt.cancel()
-            if _ping_tasks:
-                try:
-                    await asyncio.wait_for(asyncio.gather(*_ping_tasks, return_exceptions=True), timeout=2.0)
-                except Exception:
-                    pass
-            if hasattr(self, "active_ping_tasks"):
-                self.active_ping_tasks.clear()
-            if hasattr(self, "active_monitors"):
-                self.active_monitors.clear()
-            if hasattr(self, "active_ping_deadlines"):
-                self.active_ping_deadlines.clear()
+            async def _lock_node(c):
+                if c is None or c.user is None:
+                    return
 
-            # 3. Cleanly tear down sgcncall (wakes events & awaits exit BEFORE closing its session)
-            _armed = globals().get("SGCNCALL_ARMED")
-            if isinstance(_armed, dict):
-                _armed.pop(self.user.id, None)
+                uid = c.user.id
+                uid_s = str(uid)
 
-            _st = getattr(self, "_sgcncall_state", None)
-            self._sgcncall_state = None
+                # 1. Disarm ALL playback, cam & streaming flags immediately
+                c.loud_active = False
+                c._loud_epoch = getattr(c, "_loud_epoch", 0) + 1
+                c.song_active = False
+                c.cam_active = False
+                c._cam_epoch = getattr(c, "_cam_epoch", 0) + 1
+                c.custom_stream_active = False
 
-            if isinstance(_st, dict):
-                _st["active"] = False
-                for _ev_key in ("sched_wake", "work_ready", "sweep_wake"):
-                    _ev_obj = _st.get(_ev_key)
-                    if _ev_obj is not None:
-                        _ev_obj.set()
+                live_cam = getattr(c, "_cam_live", None)
+                c._cam_live = None
+                if isinstance(live_cam, dict) and live_cam.get("reload_event") is not None:
+                    live_cam["reload_event"].set()
 
-                _sg_tasks = [
-                    t for t in list(_st.get("tasks", []))
-                    if t is not cur_task and hasattr(t, "done") and not t.done()
-                ]
-                for _t in _sg_tasks:
-                    _t.cancel()
-                if _sg_tasks:
+                # Stop active audio/video transmission on frame 0
+                for _vc in list(c.voice_clients):
                     try:
-                        await asyncio.wait_for(asyncio.gather(*_sg_tasks, return_exceptions=True), timeout=3.0)
+                        if _vc.is_playing():
+                            _vc.stop()
                     except Exception:
                         pass
 
-                for _k in (
-                    "tasks", "p0_queue", "p1_queue", "p0_set", "p1_set",
-                    "in_flight", "dirty", "last_seen", "gc_last_win",
-                    "gc_emoji_idx", "retry_heap", "gc_reset_at",
-                    "gc_shared_streak", "dead_gcs",
-                ):
-                    _c = _st.get(_k)
-                    if hasattr(_c, "clear"):
-                        _c.clear()
+                # 2. Cancel & await RGB stream task so it cannot overwrite cleared presence
+                _rgb_t = getattr(c, "_rgb_task", None)
+                c.stop_rgb_task()
+                if _rgb_t is not None and _rgb_t is not cur_task and hasattr(_rgb_t, "done") and not _rgb_t.done():
+                    try:
+                        await asyncio.wait_for(asyncio.gather(_rgb_t, return_exceptions=True), timeout=2.0)
+                    except Exception:
+                        pass
 
-                for _sk in ("session", "owned_session"):
-                    _sess = _st.get(_sk)
-                    if _sess and not _sess.closed:
+                # 3. Kill ^ping monitors
+                _ping_tasks = [
+                    _pt for _pt in list(getattr(c, "active_ping_tasks", {}).values())
+                    if _pt is not cur_task and hasattr(_pt, "done") and not _pt.done()
+                ]
+                for _pt in _ping_tasks:
+                    _pt.cancel()
+                if _ping_tasks:
+                    try:
+                        await asyncio.wait_for(asyncio.gather(*_ping_tasks, return_exceptions=True), timeout=2.0)
+                    except Exception:
+                        pass
+                if hasattr(c, "active_ping_tasks"):
+                    c.active_ping_tasks.clear()
+                if hasattr(c, "active_monitors"):
+                    c.active_monitors.clear()
+                if hasattr(c, "active_ping_deadlines"):
+                    c.active_ping_deadlines.clear()
+
+                # 4. Tear down sgcncall cleanly
+                _armed = globals().get("SGCNCALL_ARMED")
+                if isinstance(_armed, dict):
+                    _armed.pop(uid, None)
+
+                _st = getattr(c, "_sgcncall_state", None)
+                c._sgcncall_state = None
+                if isinstance(_st, dict):
+                    _st["active"] = False
+                    for _ev_key in ("sched_wake", "work_ready", "sweep_wake"):
+                        _ev_obj = _st.get(_ev_key)
+                        if _ev_obj is not None:
+                            _ev_obj.set()
+                    _sg_tasks = [
+                        t for t in list(_st.get("tasks", []))
+                        if t is not cur_task and hasattr(t, "done") and not t.done()
+                    ]
+                    for _t in _sg_tasks:
+                        _t.cancel()
+                    if _sg_tasks:
                         try:
-                            await _sess.close()
+                            await asyncio.wait_for(asyncio.gather(*_sg_tasks, return_exceptions=True), timeout=3.0)
+                        except Exception:
+                            pass
+                    for _k in (
+                        "tasks", "p0_queue", "p1_queue", "p0_set", "p1_set",
+                        "in_flight", "dirty", "last_seen", "gc_last_win",
+                        "gc_emoji_idx", "retry_heap", "gc_reset_at",
+                        "gc_shared_streak", "dead_gcs",
+                    ):
+                        _container = _st.get(_k)
+                        if hasattr(_container, "clear"):
+                            _container.clear()
+                    for _sk in ("session", "owned_session"):
+                        _sess = _st.get(_sk)
+                        if _sess and not _sess.closed:
+                            try:
+                                await _sess.close()
+                            except Exception:
+                                pass
+
+                # 5. Cancel ALL background tasks owned by this node
+                _exact_names = {
+                    f"quest_{uid_s}",
+                    f"song_{uid_s}",
+                    f"cam_{uid_s}",
+                    f"loud_{uid_s}",
+                    f"rgbstream_{uid_s}",
+                    f"gcncall_{uid_s}",
+                    f"gcspamall_{uid_s}",
+                    f"gcleave_{uid_s}",
+                    f"gcleaveall_{uid_s}",
+                    f"gcremoveall_{uid_s}",
+                }
+                _owned_cancelled = []
+                for _task in asyncio.all_tasks():
+                    if _task is cur_task or _task.done():
+                        continue
+                    _tname = _task.get_name()
+                    if (
+                        _tname in _exact_names
+                        or _tname.startswith((
+                            f"sgcncall_{uid_s}",
+                            f"quest_{uid_s}_",
+                            f"serverjoin_{uid_s}_",
+                            f"serverleave_{uid_s}_",
+                            f"purge_{uid_s}_",
+                            f"gcjoin_{uid_s}_",
+                        ))
+                        or (
+                            _tname.startswith(("cgcnc_", "gccreate_", "gccall_", "cms_", "spam_", "gcnc_", "arcade_"))
+                            and (f"_{uid_s}_" in _tname or _tname.endswith(f"_{uid_s}"))
+                        )
+                    ):
+                        _task.cancel()
+                        _owned_cancelled.append(_task)
+
+                if _owned_cancelled:
+                    try:
+                        await asyncio.wait_for(asyncio.gather(*_owned_cancelled, return_exceptions=True), timeout=3.0)
+                    except Exception:
+                        pass
+
+                # 6. Force-disconnect ALL voice/camera sockets (Server VC + Group Chat Op 4 fallback)
+                for _vc in list(c.voice_clients):
+                    try:
+                        if _vc.is_playing():
+                            _vc.stop()
+                        await asyncio.wait_for(_vc.disconnect(force=True), timeout=4.0)
+                    except Exception:
+                        try:
+                            if getattr(_vc, "guild", None) is not None:
+                                await asyncio.wait_for(
+                                    _vc.guild.change_voice_state(channel=None, self_video=False),
+                                    timeout=3.0,
+                                )
                         except Exception:
                             pass
 
-            # 4. Cancel ALL background tasks owned by this bot
-            _my_uid = str(self.user.id)
-            _exact_names = {
-                f"quest_{_my_uid}",
-                f"song_{_my_uid}",
-                f"cam_{_my_uid}",
-                f"loud_{_my_uid}",
-                f"rgbstream_{_my_uid}",
-                f"gcncall_{_my_uid}",
-                f"gcspamall_{_my_uid}",
-                f"gcleave_{_my_uid}",
-                f"gcleaveall_{_my_uid}",
-                f"gcremoveall_{_my_uid}",
-            }
-            _owned_cancelled = []
-            for _task in asyncio.all_tasks():
-                if _task is cur_task or _task.done():
-                    continue
-                _tname = _task.get_name()
-                if (
-                    _tname in _exact_names
-                    or _tname.startswith((
-                        f"sgcncall_{_my_uid}",
-                        f"quest_{_my_uid}_",
-                        f"serverjoin_{_my_uid}_",
-                        f"serverleave_{_my_uid}_",
-                        f"purge_{_my_uid}_",
-                        f"gcjoin_{_my_uid}_",
-                    ))
-                    or (
-                        _tname.startswith(("cgcnc_", "gccreate_", "gccall_", "cms_", "spam_", "gcnc_", "arcade_"))
-                        and (f"_{_my_uid}_" in _tname or _tname.endswith(f"_{_my_uid}"))
-                    )
-                ):
-                    _task.cancel()
-                    _owned_cancelled.append(_task)
-
-            if _owned_cancelled:
-                try:
-                    await asyncio.wait_for(asyncio.gather(*_owned_cancelled, return_exceptions=True), timeout=3.0)
-                except Exception:
-                    pass
-
-            # 5. Force-disconnect voice / kill FFmpeg (with ghost voice-state fallback)
-            for _vc in list(self.voice_clients):
-                try:
-                    if _vc.is_playing():
-                        _vc.stop()
-                    await asyncio.wait_for(_vc.disconnect(force=True), timeout=4.0)
-                except Exception:
+                if c.ws and getattr(c.ws, "open", False):
+                    # Clear any Group Chat call/camera state directly
                     try:
-                        if getattr(_vc, "guild", None) is not None:
-                            await asyncio.wait_for(
-                                _vc.guild.change_voice_state(channel=None),
-                                timeout=3.0,
-                            )
+                        await asyncio.wait_for(
+                            c.ws.send_as_json({
+                                "op": 4,
+                                "d": {
+                                    "guild_id": None,
+                                    "channel_id": None,
+                                    "self_mute": True,
+                                    "self_deaf": True,
+                                    "self_video": False,
+                                },
+                            }),
+                            timeout=2.0,
+                        )
                     except Exception:
                         pass
 
-            # 6. Reset antiratelimit hook, close raw_session & purge internal caches
-            self._gov_patched = False
-            self._gov_active = False
-            self._gov_session = None
-            if hasattr(self, "_original_request"):
-                delattr(self, "_original_request")
+                    # Clear purple Streaming presence directly via Gateway Op 3 (bypasses HTTP settings timeout)
+                    try:
+                        await asyncio.wait_for(
+                            c.ws.send_as_json({
+                                "op": 3,
+                                "d": {
+                                    "since": 0,
+                                    "activities": [],
+                                    "status": "online",
+                                    "afk": False,
+                                },
+                            }),
+                            timeout=2.0,
+                        )
+                        c._last_presence_type = "cleared"
+                    except Exception:
+                        pass
 
-            if self.raw_session and not self.raw_session.closed:
-                try:
-                    await self.raw_session.close()
-                except Exception:
-                    pass
-                self.raw_session = None
+                # 7. Reset governor, close raw_session & purge caches
+                c._gov_patched = False
+                c._gov_active = False
+                c._gov_session = None
+                if hasattr(c, "_original_request"):
+                    delattr(c, "_original_request")
 
-            self.processed_sspam_ids.clear()
-            _conn = getattr(self, "_connection", None)
-            if _conn is not None and getattr(_conn, "_messages", None) is not None:
-                _conn._messages.clear()
+                if c.raw_session and not c.raw_session.closed:
+                    try:
+                        await c.raw_session.close()
+                    except Exception:
+                        pass
+                    c.raw_session = None
 
-            # 7. Atomic FIFO 1-bot responder (works even if Bot #0 isn't in this channel)
-            if _mark_seen("_LOCK_CMD_SEEN", message.id):
-                await asyncio.sleep(0.8)
+                c.processed_sspam_ids.clear()
+                _conn = getattr(c, "_connection", None)
+                if _conn is not None and getattr(_conn, "_messages", None) is not None:
+                    _conn._messages.clear()
 
-                for _reg in (gcnc_tasks, spam_tasks, globals().get("quest_tasks")):
-                    if isinstance(_reg, dict):
-                        for _tlist in list(_reg.values()):
-                            if isinstance(_tlist, list):
-                                for _t in _tlist:
-                                    if hasattr(_t, "cancel") and not _t.done():
-                                        _t.cancel()
-                            elif hasattr(_tlist, "cancel") and not _tlist.done():
-                                _tlist.cancel()
-                        _reg.clear()
+            await asyncio.gather(*(_lock_node(c) for c in all_nodes), return_exceptions=True)
 
-                try:
-                    await message.delete()
-                except Exception:
-                    pass
-                try:
-                    await message.channel.send(
-                        "> 🔒 **[SWARM LOCKED]** Ghost Protocol active. All nodes online-idle, loops killed & RAM trimmed.",
-                        delete_after=4.0,
-                    )
-                except Exception:
-                    pass
+            for _reg in (gcnc_tasks, spam_tasks, globals().get("quest_tasks")):
+                if isinstance(_reg, dict):
+                    for _tlist in list(_reg.values()):
+                        if isinstance(_tlist, list):
+                            for _t in _tlist:
+                                if hasattr(_t, "cancel") and not _t.done():
+                                    _t.cancel()
+                        elif hasattr(_tlist, "cancel") and not _tlist.done():
+                            _tlist.cancel()
+                    _reg.clear()
 
-                _g_gc = globals().get("gc")
-                if _g_gc is not None:
-                    _g_gc.collect()
-                try:
-                    _libc = ctypes.CDLL("libc.so.6")
-                    _libc.malloc_trim.argtypes = [ctypes.c_size_t]
-                    _libc.malloc_trim.restype = ctypes.c_int
-                    _libc.malloc_trim(0)
-                except Exception:
-                    pass
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            try:
+                await message.channel.send(
+                    "> 🔒 **[SWARM LOCKED]** Ghost Protocol active. All streams, loops & voice killed.",
+                    delete_after=4.0,
+                )
+            except Exception:
+                pass
+
+            _g_gc = globals().get("gc")
+            if _g_gc is not None:
+                _g_gc.collect()
+            try:
+                _libc = ctypes.CDLL("libc.so.6")
+                _libc.malloc_trim.argtypes = [ctypes.c_size_t]
+                _libc.malloc_trim.restype = ctypes.c_int
+                _libc.malloc_trim(0)
+            except Exception:
+                pass
             return
-            
+
         elif command == "unlock":
-            # 🔓 WAKE UP PROTOCOL: Rebuild socket pool & wake background presence/cleaner loops
+            # 🔓 WAKE UP PROTOCOL: Rebuild socket pool & wake background presence/cleaner loops across all nodes
             if message.author.id != MAIN_OWNER:
                 return
-        
+
+            if not _mark_seen("_LOCK_CMD_SEEN", message.id):
+                return
+
             globals()["SWARM_LOCKED"] = False
             globals()["ARCADE_KILL_SWITCH"] = False
-            self._last_presence_type = None
-            self.ensure_raw_session()
+            all_nodes = list(CLIENTS) if self in CLIENTS else [self] + list(CLIENTS)
+            for c in all_nodes:
+                c._last_presence_type = None
+                if not c.is_closed():
+                    c.ensure_raw_session()
             get_swarm_unlock_event().set()
-        
-            # Atomic 1-bot confirmation (works in ANY GC/DM even if ACTIVE_SWARM[0] isn't present)
-            if _mark_seen("_LOCK_CMD_SEEN", message.id):
-                await asyncio.sleep(0.5)
-                try:
-                    await message.delete()
-                except Exception:
-                    pass
-                try:
-                    await message.channel.send(
-                        "> 🔓 **[SWARM UNLOCKED]** Network restored. All nodes active.",
-                        delete_after=4.0,
-                    )
-                except Exception:
-                    pass
+
+            await asyncio.sleep(0.4)
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            try:
+                await message.channel.send(
+                    "> 🔓 **[SWARM UNLOCKED]** Network restored. All nodes active.",
+                    delete_after=4.0,
+                )
+            except Exception:
+                pass
             return
             
         elif command == "unplay":
