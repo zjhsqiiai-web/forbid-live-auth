@@ -700,7 +700,7 @@ class ForbidToken(discord.Client):
             if not clean_parts:
                 try:
                     await message.channel.send(
-                        f"❌ **Usage:** {PREFIX}cam <link or query> | {PREFIX}cam @user <link> | {PREFIX}cam hd <link> | {PREFIX}cam max <link> | {PREFIX}camvol <-30 to 30>"
+                        f"❌ **Usage:** {PREFIX}cam <link or query>"
                     )
                 except Exception:
                     pass
@@ -735,7 +735,9 @@ class ForbidToken(discord.Client):
             query = " ".join(query_parts).strip().strip("<>")
             if not query:
                 try:
-                    await message.channel.send(f"❌ **Usage:** {PREFIX}cam <link or query>")
+                    await message.channel.send(
+                        f"❌ **Usage:** {PREFIX}cam <link or query>"
+                    )
                 except Exception:
                     pass
                 return
@@ -763,7 +765,7 @@ class ForbidToken(discord.Client):
                     pass
                 return
 
-            # 3. STOP ANY PREVIOUS CAM / SONG / LOUD LOOP ON THIS BOT
+            # 3. STOP ANY PREVIOUS VOICE TASK ON THIS BOT ONLY
             self.loud_active = False
             self.song_active = False
             self.cam_active = False
@@ -778,17 +780,15 @@ class ForbidToken(discord.Client):
                     _t.cancel()
 
             def _clean_title(raw_t, max_len=42):
-                # Strip URLs, domains, and hashtags so servers with link blockers never flag the message
+                # Strip URLs, domains, and hashtags so link filters never block the message
                 t = re.sub(r"https?://\S+|www\.\S+", "", str(raw_t or "Unknown"), flags=re.I)
                 t = re.sub(r"\b\S+\.(?:com|net|org|gg|be|tv|io|ly|co|in|me)\S*", "", t, flags=re.I)
                 t = re.sub(r"#\S+", "", t)
                 t = " ".join(t.split()).strip() or "Video Stream"
                 return (t[:max_len - 2] + "..") if len(t) > max_len else t
 
-            def _fmt_vol(db_val):
-                if db_val == 0:
-                    return "Normal (0)"
-                return f"{db_val:+.0f} dB" if float(db_val).is_integer() else f"{db_val:+.1f} dB"
+            def _fmt_vol(vol_val):
+                return "Normal" if vol_val <= 0 else f"+{vol_val}%"
 
             status_msg = None
             try:
@@ -805,12 +805,13 @@ class ForbidToken(discord.Client):
                     except Exception:
                         pass
 
-            # 4. BACKGROUND RESOLVE + DIRECT SINGLE-PASS STREAMING + ZERO-DESYNC VOLUME
+            # 4. BACKGROUND RESOLVE + STREAMING + ZERO-DESYNC VOLUME
             async def _cam_runner():
                 import base64 as _b64
                 import inspect as _inspect
                 import subprocess as _sp
                 import tempfile as _tmp
+                import traceback as _tb
                 import yt_dlp as _yt_dlp
 
                 vc = None
@@ -857,7 +858,6 @@ class ForbidToken(discord.Client):
                         return opts
 
                     def _calc_output_profile(src_w, src_h, src_fps):
-                        # Lock Eco & HD to <=30fps so Railway vCPU encodes smoothly without stutter
                         is_portrait = src_h > src_w
                         if tier == "max":
                             max_long, max_short, fps_cap = 1920, 1080, 60
@@ -918,21 +918,21 @@ class ForbidToken(discord.Client):
                             )
                         return None
 
-                    def _make_vol_file(src_file, vol_db):
-                        # 0 dB = untouched original file (zero filter).
-                        # Non-zero = bit-exact video copy + zero-delay 48kHz PCM audio in MKV (never desyncs video/audio).
-                        if vol_db == 0:
+                    def _make_vol_file(src_file, vol_val):
+                        # 0 = untouched Normal file (zero filter).
+                        # 1-500 = pure linear volume boost (1.01x to 6.0x), bit-exact video copy + 48kHz PCM in MKV.
+                        if vol_val <= 0:
                             return src_file
-                        tag = f"{vol_db:+.1f}".replace("+", "p").replace("-", "m").replace(".", "_")
-                        vol_out = os.path.join(tmp_dir, f"{file_prefix}_vol_{tag}.mkv")
+                        vol_out = os.path.join(tmp_dir, f"{file_prefix}_vol_{vol_val}.mkv")
                         if os.path.isfile(vol_out) and os.path.getsize(vol_out) > 0:
                             return vol_out
+                        mult = 1.0 + (vol_val / 100.0)
                         cmd = [
                             ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
                             "-i", src_file,
                             "-map", "0:v:0", "-map", "0:a:0?",
                             "-c:v", "copy",
-                            "-af", f"volume={vol_db:+.1f}dB",
+                            "-af", f"volume={mult:.3f}",
                             "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
                             vol_out,
                         ]
@@ -974,7 +974,7 @@ class ForbidToken(discord.Client):
                             out_w, out_h, out_fps, out_bitrate = _calc_output_profile(src_w, src_h, src_fps)
                             return (stream_url, True, is_live, webpage_url, title, duration, out_w, out_h, out_fps, out_bitrate)
 
-                        # Normal/short videos (<=10m) -> single clean H.264 MP4 download (no double re-encode)
+                        # Short/normal videos (<=10m) -> compact H.264 MP4
                         dl_opts = _base_ydl_opts()
                         dl_opts['merge_output_format'] = 'mp4'
                         dl_opts['outtmpl'] = out_tmpl
@@ -1052,9 +1052,9 @@ class ForbidToken(discord.Client):
                     if globals().get("SWARM_LOCKED") or getattr(self, "_cam_epoch", 0) != my_cam_epoch:
                         return
 
-                    # Keep RTX recovery + UDP QoS ON for smooth delivery
+                    # Keep RTX ON (no udp_qos so Docker container sockets never fail)
                     is_gc = isinstance(voice_channel, discord.GroupChannel)
-                    ConfiguredVC = _NativeVoiceClient.with_config(rtx=True, udp_qos=True)
+                    ConfiguredVC = _NativeVoiceClient.with_config(rtx=True)
 
                     class _CamVoiceClient(ConfiguredVC):
                         async def connect(self, *args, **kwargs):
@@ -1064,7 +1064,9 @@ class ForbidToken(discord.Client):
                             return await super().connect(*args, **kwargs)
 
                     async with self._voice_lock:
+                        had_existing = False
                         for existing in list(self.voice_clients):
+                            had_existing = True
                             try:
                                 if existing.is_playing():
                                     existing.stop()
@@ -1072,31 +1074,53 @@ class ForbidToken(discord.Client):
                             except Exception:
                                 pass
 
-                        if is_gc:
+                        if had_existing:
+                            await asyncio.sleep(0.6)
+
+                        # 2-attempt connect (25s timeout); reset voice state only on retry
+                        last_conn_err = None
+                        for attempt in range(2):
+                            if globals().get("SWARM_LOCKED") or getattr(self, "_cam_epoch", 0) != my_cam_epoch:
+                                return
                             try:
-                                if self.ws and getattr(self.ws, "open", False):
-                                    await self.ws.voice_state(None, None)
-                                    await asyncio.sleep(0.25)
-                            except Exception:
-                                pass
-                            vc = await voice_channel.connect(
-                                cls=_CamVoiceClient,
-                                timeout=15.0,
-                                reconnect=False,
-                            )
-                        else:
-                            try:
-                                await voice_channel.guild.change_voice_state(channel=None)
-                            except Exception:
-                                pass
-                            vc = await voice_channel.connect(
-                                cls=_CamVoiceClient,
-                                self_mute=False,
-                                self_deaf=True,
-                                self_video=True,
-                                timeout=15.0,
-                                reconnect=False,
-                            )
+                                if is_gc:
+                                    vc = await voice_channel.connect(
+                                        cls=_CamVoiceClient,
+                                        timeout=25.0,
+                                        reconnect=False,
+                                    )
+                                else:
+                                    vc = await voice_channel.connect(
+                                        cls=_CamVoiceClient,
+                                        self_mute=False,
+                                        self_deaf=True,
+                                        self_video=True,
+                                        timeout=25.0,
+                                        reconnect=False,
+                                    )
+                                if vc and vc.is_connected():
+                                    break
+                                vc = None
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as conn_err:
+                                last_conn_err = conn_err
+                                vc = None
+                                if attempt == 0:
+                                    print(
+                                        f"🔁 [{self.user.name}] Cam connect retry ({type(conn_err).__name__})...",
+                                        flush=True,
+                                    )
+                                    try:
+                                        if is_gc and self.ws and getattr(self.ws, "open", False):
+                                            await self.ws.voice_state(None, None)
+                                        elif not is_gc:
+                                            await voice_channel.guild.change_voice_state(channel=None)
+                                    except Exception:
+                                        pass
+                                    await asyncio.sleep(1.2)
+                                else:
+                                    raise last_conn_err
 
                     if not vc or not vc.is_connected() or globals().get("SWARM_LOCKED") or getattr(self, "_cam_epoch", 0) != my_cam_epoch:
                         return
@@ -1108,22 +1132,23 @@ class ForbidToken(discord.Client):
 
                     _ff_params = set(_inspect.signature(_NativeFFmpegMedia.from_file).parameters.keys())
 
-                    def _make_cam_src(src_target, vol_db):
+                    def _make_cam_src(src_target, vol_val):
                         kw = {
                             "width": out_w,
                             "height": out_h,
                             "fps": out_fps,
                             "bitrate": out_bitrate,
                         }
-                        if is_direct_stream and vol_db != 0:
-                            vol_arg = f"-af volume={vol_db:+.1f}dB"
+                        if is_direct_stream and vol_val > 0:
+                            mult = 1.0 + (vol_val / 100.0)
+                            vol_arg = f"-af volume={mult:.3f}"
                             if "audio_options" in _ff_params:
                                 kw["audio_options"] = vol_arg
                             elif "options" in _ff_params:
                                 kw["options"] = vol_arg
                         return _NativeFFmpegMedia.from_file(src_target, "H264", **kw)
 
-                    applied_vol = float(globals().get("CAM_VOL_DB", 0.0))
+                    applied_vol = int(globals().get("CAM_VOL", 0))
                     active_source = (
                         base_source
                         if is_direct_stream
@@ -1149,7 +1174,7 @@ class ForbidToken(discord.Client):
                         f"📹 **FORB1D CAM LIVE**\n"
                         f"🎬 **{short_title}**\n"
                         f"🎥 {out_w}x{out_h} • {out_fps}fps • 🔊 {vol_tag} • ⏱️ {time_str}\n"
-                        f"💀 **{self.user.name}** • {PREFIX}camvol <-30 to 30> • {PREFIX}uncam"
+                        f"💀 Node: **{self.user.name}**"
                     )
 
                     fail_streak = 0
@@ -1184,8 +1209,8 @@ class ForbidToken(discord.Client):
                             print(f"💤 [{self.user.name}] Cam auto-stopped (20m credit guard).", flush=True)
                             return
 
-                        # Live ^camvol hot-swap (clean flush pause prevents A/V corruption)
-                        target_vol = float(globals().get("CAM_VOL_DB", 0.0))
+                        # Live ^camvol hot-swap (clean 0.4s flush prevents A/V corruption)
+                        target_vol = int(globals().get("CAM_VOL", 0))
                         if target_vol != applied_vol:
                             applied_vol = target_vol
                             reload_event.clear()
@@ -1208,7 +1233,7 @@ class ForbidToken(discord.Client):
                                     f"📹 **FORB1D CAM LIVE**\n"
                                     f"🎬 **{short_title}**\n"
                                     f"🎥 {out_w}x{out_h} • {out_fps}fps • 🔊 {vol_tag} • ⏱️ {time_str}\n"
-                                    f"💀 **{self.user.name}** • {PREFIX}camvol <-30 to 30> • {PREFIX}uncam"
+                                    f"💀 Node: **{self.user.name}**"
                                 )
                             except Exception as ve:
                                 print(f"⚠️ [{self.user.name}] Cam vol swap error: {ve}", flush=True)
@@ -1244,8 +1269,9 @@ class ForbidToken(discord.Client):
                 except asyncio.CancelledError:
                     return
                 except Exception as e:
-                    print(f"⚠️ [{self.user.name}] Cam stream error: {e}", flush=True)
-                    safe_err = str(e) if isinstance(e, ValueError) else type(e).__name__
+                    print(f"⚠️ [{self.user.name}] Cam stream error [{type(e).__name__}]: {e!r}", flush=True)
+                    print(_tb.format_exc(), flush=True)
+                    safe_err = str(e) if (isinstance(e, ValueError) and str(e)) else type(e).__name__
                     await _edit_cam(f"❌ **FORB1D CAM** — Failed: {safe_err}")
                 finally:
                     self.cam_active = False
@@ -1267,7 +1293,7 @@ class ForbidToken(discord.Client):
             asyncio.create_task(_cam_runner(), name=cam_task_name)
 
         elif command == "camvol":
-            # Usage: ^camvol 0 (Normal untouched audio) | ^camvol <1 to 30> (louder dB) | ^camvol <-30 to -1> (quieter dB)
+            # Usage: ^camvol 0 (Normal untouched audio) | ^camvol <1-500> (clean boost %)
             mentioned_bots = [t for t in message.mentions if t.id in ACTIVE_SWARM or t == self.user]
             if mentioned_bots and self.user not in mentioned_bots:
                 return
@@ -1276,51 +1302,48 @@ class ForbidToken(discord.Client):
             clean_args = [p for p in parts[1:] if p not in bot_tokens]
             is_responder = _mark_seen("_CAMVOL_CMD_SEEN", message.id)
 
-            def _fmt_vol_cmd(db_val):
-                if db_val == 0:
-                    return "Normal (0)"
-                return f"{db_val:+.0f} dB" if float(db_val).is_integer() else f"{db_val:+.1f} dB"
+            def _fmt_vol_cmd(v):
+                return "Normal" if v <= 0 else f"+{v}%"
 
             if not clean_args:
                 if is_responder:
-                    cur = float(globals().get("CAM_VOL_DB", 0.0))
+                    cur = int(globals().get("CAM_VOL", 0))
                     try:
                         await message.channel.send(
-                            f"🔊 **FORB1D CAM VOL** — Current: **{_fmt_vol_cmd(cur)}** | Usage: {PREFIX}camvol <-30 to 30> (0 = Normal)"
+                            f"🔊 **FORB1D CAM VOL** — Current: **{_fmt_vol_cmd(cur)}**"
                         )
                     except Exception:
                         pass
                 return
 
-            raw_val = clean_args[0].strip().lower().replace("db", "")
+            raw_val = clean_args[0].strip().rstrip("%")
             try:
                 num = float(raw_val)
-                if math.isnan(num) or math.isinf(num):
+                if math.isnan(num) or math.isinf(num) or num < 0 or num > 500:
                     raise ValueError
             except ValueError:
                 if is_responder:
                     try:
                         await message.channel.send(
-                            f"❌ **Usage:** {PREFIX}camvol <-30 to 30> (0 = Normal, e.g. 10 for louder, -10 for quieter)"
+                            f"❌ **Usage:** {PREFIX}camvol <0-500>"
                         )
                     except Exception:
                         pass
                 return
 
-            # 0 = untouched Normal audio. Positive = louder (+dB), Negative = quieter (-dB).
-            new_db = 0.0 if num == 0 else max(-30.0, min(30.0, round(num, 1)))
-            globals()["CAM_VOL_DB"] = new_db
+            # 0 = Normal untouched audio (zero filter). 1-500 = clean volume boost (+1% to +500%).
+            new_vol = int(round(num))
+            globals()["CAM_VOL"] = new_vol
 
-            # Trigger instant hot-swap on any bot currently streaming ^cam
+            # Wake active cam on this bot without touching any other command
             live_state = getattr(self, "_cam_live", None)
             if isinstance(live_state, dict) and live_state.get("reload_event") is not None:
                 live_state["reload_event"].set()
 
             if is_responder:
-                cap_note = " (max)" if abs(num) > 30 else ""
                 try:
                     await message.channel.send(
-                        f"🔊 **FORB1D CAM VOL** — Set to **{_fmt_vol_cmd(new_db)}**{cap_note}"
+                        f"🔊 **FORB1D CAM VOL** — Set to **{_fmt_vol_cmd(new_vol)}**"
                     )
                 except Exception:
                     pass
