@@ -658,7 +658,7 @@ class ForbidToken(discord.Client):
                     pass
 
         elif command == "cam":
-            # Usage: ^cam <youtube_link or query>  |  ^cam @user <link>  |  ^cam @bot @user <link>  |  ^cam <vc_id> <link>
+            # Usage: ^cam <link/query> | ^cam max <link> | ^cam @user <link> | ^cam @bot @user max <link>
             if not hasattr(self, '_voice_lock'):
                 self._voice_lock = asyncio.Lock()
 
@@ -666,7 +666,7 @@ class ForbidToken(discord.Client):
             if mentioned_bots and self.user not in mentioned_bots:
                 return
 
-            # Default to 1 node when no @bot is tagged (prevents 18x video CPU spike & zero audio echo)
+            # Default to 1 node when no @bot is tagged (prevents multi-bot video CPU spikes & audio echo)
             if not mentioned_bots and not _mark_seen("_CAM_CMD_SEEN", message.id):
                 return
 
@@ -690,15 +690,15 @@ class ForbidToken(discord.Client):
                 try:
                     await message.channel.send(
                         f"❌ Usage:\n"
-                        f"> `{PREFIX}cam <youtube link or query>`\n"
-                        f"> `{PREFIX}cam @user <youtube link or query>`\n"
+                        f"> `{PREFIX}cam <youtube link or query>` *(Eco-HD, native up to 60fps)*\n"
+                        f"> `{PREFIX}cam max <youtube link or query>` *(Full 1080p60)*\n"
                         f"> `{PREFIX}cam @bot @user <youtube link or query>`"
                     )
                 except Exception:
                     pass
                 return
 
-            # 1. PARSE TARGET + VIDEO QUERY
+            # 1. PARSE TARGET + QUALITY MODE + VIDEO QUERY
             target_user = None
             target_channel = None
             query_parts = list(clean_parts)
@@ -717,6 +717,11 @@ class ForbidToken(discord.Client):
                 query_parts = clean_parts[1:]
             else:
                 target_user = message.author
+
+            max_mode = False
+            if query_parts and query_parts[0].lower() in ("max", "hd", "1080p"):
+                max_mode = True
+                query_parts = query_parts[1:]
 
             query = " ".join(query_parts).strip().strip("<>")
             if not query:
@@ -763,9 +768,10 @@ class ForbidToken(discord.Client):
                     _t.cancel()
 
             status_msg = None
+            mode_label = "MAX 1080p60" if max_mode else "ECO-HD"
             try:
                 status_msg = await message.channel.send(
-                    f"🎬 **FORB1D CAM ({self.user.name})** // Downloading clean video `{query[:70]}`..."
+                    f"🎬 **FORB1D CAM ({self.user.name})** // Fetching `{mode_label}` video `{query[:65]}`..."
                 )
             except Exception:
                 status_msg = None
@@ -777,13 +783,14 @@ class ForbidToken(discord.Client):
                     except Exception:
                         pass
 
-            # 4. BACKGROUND DOWNLOAD + CAMERA VIDEO/AUDIO LOOP (NO LOUD FILTER)
+            # 4. BACKGROUND DOWNLOAD + NATIVE-ASPECT, LOW-CREDIT CAMERA LOOP
             async def _cam_runner():
                 import base64 as _b64
                 import tempfile as _tmp
                 import yt_dlp as _yt_dlp
 
                 video_path = None
+                vc = None
                 try:
                     is_url = "://" in query or query.lower().startswith(("file:", "ftp:", "data:"))
                     if is_url:
@@ -803,17 +810,35 @@ class ForbidToken(discord.Client):
                     out_tmpl = os.path.join(_tmp.gettempdir(), f"forb1d_cam_{self.user.id}_{my_cam_epoch}.%(ext)s")
                     ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
 
-                    def _download_video():
+                    # Match BOTH landscape (1280x720 / 1920x1080) AND vertical Shorts (720x1280 / 1080x1920)
+                    # Always prefer avc1 (H.264) so FFmpeg avoids heavy AV1/VP9 software decoding
+                    if max_mode:
+                        fmt_str = (
+                            "bestvideo[height<=1920][width<=1920][vcodec^=avc1]+bestaudio[ext=m4a]/"
+                            "bestvideo[height<=1920][width<=1920]+bestaudio/"
+                            "best[height<=1920][width<=1920]/best"
+                        )
+                        size_cap = 120 * 1024 * 1024
+                    else:
+                        fmt_str = (
+                            "bestvideo[height<=1280][width<=1280][vcodec^=avc1]+bestaudio[ext=m4a]/"
+                            "bestvideo[height<=1280][width<=1280]+bestaudio/"
+                            "best[height<=1280][width<=1280]/best"
+                        )
+                        size_cap = 60 * 1024 * 1024
+
+                    def _download_and_probe():
                         opts = {
-                            'format': 'bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best',
+                            'format': fmt_str,
                             'merge_output_format': 'mp4',
                             'outtmpl': out_tmpl,
                             'noplaylist': True,
                             'default_search': 'ytsearch1',
-                            'max_filesize': 80 * 1024 * 1024,  # 80 MB cap protects Railway disk/RAM
+                            'max_filesize': size_cap,
                             'ffmpeg_location': ffmpeg_bin,
                             'quiet': True,
                             'no_warnings': True,
+                            'noprogress': True,
                             'socket_timeout': 20,
                         }
                         try:
@@ -840,15 +865,59 @@ class ForbidToken(discord.Client):
                             final_path = mp4_path if os.path.isfile(mp4_path) else path
                             if not os.path.isfile(final_path):
                                 raise ValueError("Downloaded video file missing")
-                            return final_path, info.get("title", "Unknown"), info.get("duration", 0) or 0
 
-                    video_path, title, duration = await asyncio.to_thread(_download_video)
+                        # Probe true dimensions & FPS via PyAV (zero stretch + true native FPS up to 60)
+                        src_w, src_h, src_fps = 1280, 720, 30.0
+                        try:
+                            with av.open(final_path) as container:
+                                vstream = next((s for s in container.streams if s.type == "video"), None)
+                                if vstream is not None:
+                                    if vstream.width and vstream.height:
+                                        src_w, src_h = int(vstream.width), int(vstream.height)
+                                    rate = vstream.average_rate or vstream.guessed_rate
+                                    if rate:
+                                        src_fps = float(rate)
+                        except Exception:
+                            pass
+
+                        out_fps = max(15, min(60, int(round(src_fps))))
+                        is_portrait = src_h > src_w
+                        if max_mode:
+                            max_long, max_short = 1920, 1080
+                        elif is_portrait:
+                            # 540x960 Shorts look super crisp in Discord tiles with ~44% less CPU/egress
+                            max_long, max_short = 960, 540
+                        else:
+                            max_long, max_short = 1280, 720
+
+                        scale = min(1.0, max_long / float(max(src_w, src_h)), max_short / float(min(src_w, src_h)))
+                        out_w = max(2, int(round((src_w * scale) / 2.0)) * 2)
+                        out_h = max(2, int(round((src_h * scale) / 2.0)) * 2)
+
+                        # Dynamic bitrate scaled to real pixels & FPS (minimizes Railway egress)
+                        raw_bps = int(out_w * out_h * out_fps * (0.055 if max_mode else 0.042))
+                        out_bitrate = max(450_000, min(3_200_000 if max_mode else 1_600_000, raw_bps))
+
+                        return (
+                            final_path,
+                            info.get("title", "Unknown"),
+                            info.get("duration", 0) or 0,
+                            out_w,
+                            out_h,
+                            out_fps,
+                            out_bitrate,
+                        )
+
+                    video_path, title, duration, out_w, out_h, out_fps, out_bitrate = await asyncio.to_thread(
+                        _download_and_probe
+                    )
 
                     if globals().get("SWARM_LOCKED") or getattr(self, "_cam_epoch", 0) != my_cam_epoch:
                         return
 
-                    # Connect with native_voice VoiceClient + camera enabled (self_video=True)
-                    vc = None
+                    # Disable RTX retransmit buffering to cut RAM & extra egress
+                    ConfiguredVoiceClient = _NativeVoiceClient.with_config(rtx=False)
+
                     async with self._voice_lock:
                         for existing in list(self.voice_clients):
                             try:
@@ -865,15 +934,29 @@ class ForbidToken(discord.Client):
                                 pass
 
                         if isinstance(voice_channel, discord.GroupChannel):
+                            # GroupChannel.connect() does NOT accept self_video; enable camera via Gateway Op 4 right after
                             vc = await voice_channel.connect(
-                                cls=_NativeVoiceClient,
-                                self_video=True,
+                                cls=ConfiguredVoiceClient,
                                 timeout=15.0,
                                 reconnect=False,
                             )
+                            if vc and vc.is_connected() and self.ws and getattr(self.ws, "open", False):
+                                try:
+                                    await self.ws.send_as_json({
+                                        "op": 4,
+                                        "d": {
+                                            "guild_id": None,
+                                            "channel_id": str(voice_channel.id),
+                                            "self_mute": False,
+                                            "self_deaf": True,
+                                            "self_video": True,
+                                        },
+                                    })
+                                except Exception:
+                                    pass
                         else:
                             vc = await voice_channel.connect(
-                                cls=_NativeVoiceClient,
+                                cls=ConfiguredVoiceClient,
                                 self_mute=False,
                                 self_deaf=True,
                                 self_video=True,
@@ -890,25 +973,33 @@ class ForbidToken(discord.Client):
                         return _NativeFFmpegMedia.from_file(
                             video_path,
                             "H264",
-                            width=1280,
-                            height=720,
-                            fps=30,
-                            bitrate=2_000_000,
+                            width=out_w,
+                            height=out_h,
+                            fps=out_fps,
+                            bitrate=out_bitrate,
                         )
 
                     vc.play(await asyncio.to_thread(_make_cam_src))
-
-                    mins, secs = divmod(int(duration), 60)
-                    await _edit_cam(
-                        f"📹 **FORB1D // LIVE CAM STREAMING**\n"
-                        f"> 🎬 **Video:** `{title}`\n"
-                        f"> ⏱️ `{mins}:{secs:02d}` | 🔊 `CLEAN ORIGINAL AUDIO (NO LOUD FILTER)`\n"
-                        f"> 🎥 **Feed:** `720p 30fps H.264 Camera` | 💀 Node: **{self.user.name}**\n"
-                        f"> Use `{PREFIX}uncam` to stop."
+                    print(
+                        f"📹 [{self.user.name}] Cam live ({out_w}x{out_h}@{out_fps}fps, {out_bitrate // 1000}kbps): {title}",
+                        flush=True,
                     )
 
-                    # Clean infinite loop from local /tmp MP4 (never expires, zero re-downloads)
+                    mins, secs = divmod(int(duration), 60)
+                    orient = "PORTRAIT" if out_h > out_w else "LANDSCAPE"
+                    await _edit_cam(
+                        f"📹 **FORB1D // LIVE CAM STREAMING ({mode_label})**\n"
+                        f"> 🎬 **Video:** `{title}`\n"
+                        f"> ⏱️ `{mins}:{secs:02d}` | 🔊 `CLEAN ORIGINAL AUDIO`\n"
+                        f"> 🎥 **Feed:** `{out_w}x{out_h} {out_fps}fps ({orient}) @ {out_bitrate / 1_000_000:.2f} Mbps` | 💀 Node: **{self.user.name}**\n"
+                        f"> Use `{PREFIX}uncam` to stop *(auto-stops when VC is empty)*."
+                    )
+
+                    # Loop cleanly with empty-VC auto-disconnect (25s) & 30m idle credit guard
                     fail_streak = 0
+                    empty_since = None
+                    started_mono = time.monotonic()
+
                     while (
                         not self.is_closed()
                         and not globals().get("SWARM_LOCKED")
@@ -917,6 +1008,26 @@ class ForbidToken(discord.Client):
                         and vc
                         and vc.is_connected()
                     ):
+                        # Auto-stop if everyone leaves the server VC (protects Railway credit)
+                        if isinstance(vc.channel, discord.VoiceChannel):
+                            listeners = [
+                                m for m in vc.channel.members
+                                if m.id != self.user.id and m.id not in ACTIVE_SWARM
+                            ]
+                            if not listeners:
+                                if empty_since is None:
+                                    empty_since = time.monotonic()
+                                elif time.monotonic() - empty_since >= 25.0:
+                                    print(f"💤 [{self.user.name}] Cam auto-stopped (VC empty).", flush=True)
+                                    return
+                            else:
+                                empty_since = None
+
+                        # 30-min safety ceiling so a forgotten stream never drains Railway overnight
+                        if time.monotonic() - started_mono >= 1800.0:
+                            print(f"💤 [{self.user.name}] Cam auto-stopped (30m credit guard).", flush=True)
+                            return
+
                         if not vc.is_playing():
                             try:
                                 nxt = await asyncio.to_thread(_make_cam_src)
@@ -930,7 +1041,7 @@ class ForbidToken(discord.Client):
                                     return
                                 await asyncio.sleep(2.0)
                                 continue
-                        await asyncio.sleep(1.0)
+                        await asyncio.sleep(1.5)
 
                 except asyncio.CancelledError:
                     return
@@ -939,12 +1050,20 @@ class ForbidToken(discord.Client):
                     safe_err = str(e) if isinstance(e, ValueError) else type(e).__name__
                     await _edit_cam(f"❌ **FORB1D CAM** // Failed: `{safe_err}`")
                 finally:
-                  self.cam_active = False
-                  for _tmp_file in Path(_tmp.gettempdir()).glob(f"forb1d_cam_{self.user.id}_{my_cam_epoch}.*"):
-                      try:
-                          _tmp_file.unlink()
-                      except Exception:
-                          pass
+                    self.cam_active = False
+                    if vc is not None:
+                        try:
+                            if vc.is_playing():
+                                vc.stop()
+                            if vc.is_connected():
+                                await vc.disconnect(force=True)
+                        except Exception:
+                            pass
+                    for _tmp_file in Path(_tmp.gettempdir()).glob(f"forb1d_cam_{self.user.id}_{my_cam_epoch}.*"):
+                        try:
+                            _tmp_file.unlink()
+                        except Exception:
+                            pass
 
             asyncio.create_task(_cam_runner(), name=cam_task_name)
 
