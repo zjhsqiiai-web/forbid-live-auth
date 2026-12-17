@@ -45,10 +45,28 @@ def _drop_deprecation_warnings(message, category, filename, lineno, file=None, l
 
 warnings.showwarning = _drop_deprecation_warnings
 
-# 🤫 THE SILENCER: Kill background INFO spam to save RAM and CPU
-logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s:%(name)s: %(message)s')
-for _noisy in ('discord', 'discord.http', 'discord.voice_state', 'discord.player', 'werkzeug'):
-    logging.getLogger(_noisy).setLevel(logging.ERROR)
+# 🤫 MASTER LOG SILENCER (Add Railway variable DEBUG_LOGS=1 anytime you want logs back)
+_DEBUG_LOGS = os.environ.get("DEBUG_LOGS", "0").strip().lower() in ("1", "true", "yes")
+_ORIG_PRINT = print
+
+if not _DEBUG_LOGS:
+    logging.disable(logging.CRITICAL)
+    try:
+        import flask.cli as _fcli
+        _fcli.show_server_banner = lambda *a, **k: None
+    except Exception:
+        pass
+    logging.getLogger("werkzeug").disabled = True
+
+    def print(*args, **kwargs):
+        msg = " ".join(str(a) for a in args)
+        # Keep ONLY real errors/dead tokens visible (replace this `if` with `pass` for 100% blank logs)
+        if any(k in msg for k in ("❌", "💀", "ERROR", "Critical", "Traceback")):
+            _ORIG_PRINT(*args, **kwargs)
+else:
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s:%(name)s: %(message)s')
+    for _noisy in ('discord', 'discord.http', 'discord.voice_state', 'discord.player', 'werkzeug'):
+        logging.getLogger(_noisy).setLevel(logging.ERROR)
 
 
 def _load_bundled_opus():
@@ -128,6 +146,16 @@ BLACKLISTED_USERS = set()
 GLOBAL_BLACKLIST_MODE = True  # Randos silently ignored by default after restarts
 SWARM_LOCKED = False
 _SWARM_UNLOCK_EVENT = None
+TOTAL_NODES = 1
+
+
+def _bot_slot(user_id: int):
+    total = max(1, len(ACTIVE_SWARM), TOTAL_NODES)
+    try:
+        idx = ACTIVE_SWARM.index(user_id)
+    except ValueError:
+        idx = user_id % total
+    return idx, total
 
 
 def get_swarm_unlock_event():
@@ -231,6 +259,36 @@ class ForbidToken(discord.Client):
         )
         return self.raw_session
 
+    
+
+    async def clear_presence_hard(self):
+        """Wipes BOTH discord.py-self's cached reconnect presence AND live Gateway presence."""
+        conn = getattr(self, "_connection", None)
+        if conn is not None:
+            if hasattr(conn, "_activity"):
+                conn._activity = None
+            if hasattr(conn, "_activities"):
+                conn._activities = []
+            if hasattr(conn, "_status"):
+                conn._status = "online"
+        if self.ws and getattr(self.ws, "open", False):
+            try:
+                await asyncio.wait_for(
+                    self.ws.send_as_json({
+                        "op": 3,
+                        "d": {
+                            "since": 0,
+                            "activities": [],
+                            "status": "online",
+                            "afk": False,
+                        },
+                    }),
+                    timeout=2.0,
+                )
+            except Exception:
+                pass
+        self._last_presence_type = "cleared"
+
     async def on_ready(self):
         print(f"🟢 [{self.user.name}] Self-Bot Account Operational.", flush=True)
 
@@ -239,7 +297,9 @@ class ForbidToken(discord.Client):
             ACTIVE_SWARM.append(uid)
             print(f"📊 [System] Swarm Capacity updated: {len(ACTIVE_SWARM)} Nodes Active.", flush=True)
 
-        if not globals().get("SWARM_LOCKED"):
+        if globals().get("SWARM_LOCKED"):
+            await self.clear_presence_hard()
+        else:
             self.ensure_raw_session()
 
         # CRITICAL FIX: Only spawn background loops ONCE per bot (never duplicate on reconnect)
@@ -290,11 +350,7 @@ class ForbidToken(discord.Client):
                 # 🛑 Zero-CPU sleep while locked (wakes instantly on ^unlock)
                 if globals().get("SWARM_LOCKED"):
                     if self._last_presence_type != "cleared":
-                        try:
-                            await self.change_presence(activity=None, status=discord.Status.online)
-                            self._last_presence_type = "cleared"
-                        except Exception:
-                            pass
+                        await self.clear_presence_hard()
                     await unlock_event.wait()
                     continue
 
@@ -323,6 +379,9 @@ class ForbidToken(discord.Client):
         if uid and uid not in ACTIVE_SWARM:
             ACTIVE_SWARM.append(uid)
             print(f"♻️ [System] {self.user.name} resumed! Swarm restored to {len(ACTIVE_SWARM)} Nodes.", flush=True)
+
+        if globals().get("SWARM_LOCKED"):
+            await self.clear_presence_hard()
 
     async def on_message(self, message):
         if message.author == self.user:
@@ -439,28 +498,174 @@ class ForbidToken(discord.Client):
                 asyncio.create_task(trigger_stunning_mobile_pc_spam())
 
         # =========================================================
-        # 🎯 THE SLIDE ENGINE 🎯
+        # 🎯 THE SLIDE ENGINE (SELF-HEALING + DYNAMIC SCALING) 🎯
         # =========================================================
         if message.author.id in SLIDE_TARGETS:
-            async def apply_slide_roast():
-                try:
-                    my_math_id = self.user.id % 8
-                    await asyncio.sleep((my_math_id * 0.05) + random.uniform(0.01, 0.03))
-                    slide_roasts = [
-                        f"ƒ✿rʙÏd Aʙʙu ＄㉫ ʙħÏdéＧA?!?  çђāl ţęŗj åm̊m̊å x̊o̊d̊t̊å <@{message.author.id}> 💀",
-                        f"FФЯБID ИΞ ΓΞЯI MД CФD DI  ƒσɾɓίδ ႪႩႩႲ ♭✺ℓ <@{message.author.id}> 🔥",
-                        f"ᵒʸᵉ fσявι∂ кι gυℓαмι кя яи∂у¢є  †℮ґѦ ∂ℌ¥Ѧη  ꀘꍏꀍꍏ ꀍ ţęŗā ƒoŗbįd ābbų  ƴAħA ħ <@{message.author.id}> 🤡",
-                        f"ᠻꪮ𝘳᥇𝓲ᦔ 𝘴ꫀ ᵇʰⁱᵈᵉᵍᵃ? 🅘︎🅣︎🅝︎🅘︎ 🅐︎🅤︎🅚︎🅐︎🅣︎? ᵗᵉʳⁱ ᵇʰᵉⁿ ᵏᵒ 𝚛𝚘𝚊𝚍 𝚙𝚎 𝚌𝚘𝚍𝚞 <@{message.author.id}> ⚡",
-                        f"chαl вє ᑕᑌᗪKᗪ †℮ґѦ Ѧ♭♭ʊ ƒ◎ґ♭ї∂ ѦℊѦ¥𐌡 𝖙𝖊𝖗𝖎 𝖒𝖆 𝖓𝖊 𝖈𝖚dк𝖉 ѕuícídє ҜЯLIД <@{message.author.id}> ☠️",
-                        f"ςђคใ вє ƒ✿rʙÏd †℮ґї ѦммѦ кѦ ґ℮℘ kRǸЄ ﻝArA <@{message.author.id}> 🔱",
-                        f"ƒ◎ґ♭ї∂ ℘Ѧ℘Ѧ s̊e̊ b̊h̊åẘ lპႺႩ? ჶ  †℮ґї мѦ LUΠD ℘ḙ <@{message.author.id}> 💥",
-                        f"σує FФЯБID ҜI GЦLДMI кѦґ ℊґї♭   ᥴꫝꪊᦔ𝘬ᦔ 𝘬𝓲 ꪖꪊꪶꪶꪖᦔ <@{message.author.id}> 👑",
-                        f"ҒΩRβID TΣRΔ ΔββU ѦℊѦʏѦ †℮ґї n̊ån̊i̊ ɕհσδηε ႺႪ RტႩმ pāŗ <@{message.author.id}> 🔥"
-                    ]
-                    await message.reply(random.choice(slide_roasts), mention_author=True)
-                except Exception:
-                    pass
-            asyncio.create_task(apply_slide_roast())
+            if not hasattr(self, "_slide_queue"):
+                self._slide_queue = deque(maxlen=3)
+                self._slide_event = asyncio.Event()
+                self._slide_worker_task = None
+                self._slide_next_at = {}
+                self._slide_last_err_log = 0.0
+
+            self._slide_queue.append((message.channel.id, message.id, message.author.id))
+            self._slide_event.set()
+
+            if self._slide_worker_task is None or self._slide_worker_task.done():
+                async def _slide_worker():
+                    req_timeout = aiohttp.ClientTimeout(total=8.0)
+                    ultra_headers = dict(globals().get("BROWSER_HEADERS") or {"User-Agent": "Mozilla/5.0"})
+                    ultra_headers["Authorization"] = str(self.http.token)
+                    ultra_headers["Content-Type"] = "application/json"
+                    _sp_hdr = getattr(getattr(self, "http", None), "encoded_super_properties", None)
+                    if _sp_hdr and "X-Super-Properties" not in ultra_headers:
+                        ultra_headers["X-Super-Properties"] = _sp_hdr
+
+                    def _j_dumps(obj):
+                        return orjson.dumps(obj) if orjson else json.dumps(obj).encode("utf-8")
+
+                    def _j_loads(raw_b):
+                        return orjson.loads(raw_b) if orjson else json.loads(raw_b.decode("utf-8", errors="ignore"))
+
+                    try:
+                        while not self.is_closed():
+                            if not self._slide_queue:
+                                self._slide_event.clear()
+                                try:
+                                    await asyncio.wait_for(self._slide_event.wait(), timeout=60.0)
+                                except asyncio.TimeoutError:
+                                    if not self._slide_queue:
+                                        return
+                                continue
+
+                            ch_id, msg_id, author_id = self._slide_queue.popleft()
+                            if globals().get("SWARM_LOCKED") or author_id not in SLIDE_TARGETS:
+                                continue
+
+                            my_idx, total_nodes = _bot_slot(self.user.id)
+                            step = max(0.08, min(0.35, 1.2 / float(total_nodes)))
+                            stagger = (my_idx * step) + random.uniform(0.01, 0.04)
+
+                            now_m = time.monotonic()
+                            if len(self._slide_next_at) > 200:
+                                self._slide_next_at = {k: v for k, v in self._slide_next_at.items() if v > now_m}
+
+                            bucket_ready = self._slide_next_at.get(ch_id, 0.0)
+                            wait_before = max(stagger, bucket_ready - now_m)
+                            if wait_before > 0:
+                                await asyncio.sleep(wait_before)
+
+                            if globals().get("SWARM_LOCKED") or author_id not in SLIDE_TARGETS:
+                                continue
+
+                            slide_roasts = [
+                                # ✦ ꜰᴏʀʙɪᴅ · ᴅᴇᴠɪɴᴇ ꜱʜᴀʏᴀʀɪ
+                                f"👑 ╮ ◈ ᴊᴀʙ ᴍᴀɪꜰɪʟ ᴍᴇɪɴ **FORBID** ᴋᴀ ɴᴀᴀᴍ ɢᴏᴏɴᴊᴛᴀ ʜᴀɪ ✦\n╰ ▸ ᴡᴀʜᴀɴ ʜᴀʀ ꜰᴀɪꜱʟᴀ ᴇᴋ ᴅᴇᴠᴛᴀ 🔥 ᴋɪ ᴛᴀʀᴀʜ ᴍᴀᴀɴᴀ ᴊᴀᴀᴛᴀ ʜᴀɪ <@{author_id}>",
+                                f"╮ ⟡ ᴊɪꜱ ʙʀᴀʜᴍᴀɴᴅ ᴋɪ ᴛᴜ ʙᴀᴀᴛ ᴋᴀʀᴛᴀ ʜᴀɪ ɴᴀ 🔱 ❖\n╰ » ᴜꜱᴋᴀ ʜᴀʀ ʀᴜʟᴇ **FORBID** ᴋᴇ ɪꜱʜᴀᴀʀᴏɴ ᴘᴇ ᴄʜᴀʟᴛᴀ ʜᴀɪ <@{author_id}> ⚡",
+                                f"💎 ╮ ⟠ ꜱᴀʙ ᴋᴜᴄʜ ᴍɪᴛ ꜱᴀᴋᴛᴀ ʜᴀɪ ɪꜱ ᴅᴜɴɪʏᴀ ᴍᴇɪɴ ◈\n╰ ‣ ᴘᴀʀ **FORBID** ᴋɪ ᴍᴀʜɪᴍᴀ ʜᴀᴍᴇꜱʜᴀ ᴀᴍᴀʀ ʀᴀʜᴇɢɪ <@{author_id}>",
+                                f"╮ ❖ ᴊɪꜱᴋɪ ᴇᴋ ɴᴀᴢᴀʀ ꜱᴇ ᴛᴏᴏꜰᴀᴀɴ ⚡ ᴛʜᴀᴍ ᴊᴀᴀᴛᴇ ʜᴀɪɴ ❖\n╰ ─ ᴡᴏ **FORBID** ʜᴀɪ, ᴛᴜ ᴋɪꜱ ᴋʜᴇᴛ ᴋɪ ᴍᴜʟɪ ʜᴀɪ <@{author_id}> 🌪️",
+
+                                # ❖ ꜰᴏʀʙɪᴅ · ꜱᴜᴘʀᴇᴍᴇ ᴘʀᴀɪꜱᴇ & ʀᴏᴀꜱᴛꜱ
+                                f"🌩️ ╮ ✦ ᴀꜱᴍᴀᴀɴ ʙʜɪ ᴊʜᴜᴋ ᴊᴀᴀᴛᴀ ʜᴀɪ ᴊɪꜱᴋᴇ ꜱᴀᴀᴍɴᴇ ✦\n╰ ◄ ᴜꜱ **FORBID** ꜱᴇ ᴛᴜ ꜱɪᴅʜɪ ᴢᴜʙᴀᴀɴ 💀 ʟᴀᴅᴀɴᴇ ᴄʜᴀʟᴀ ʜᴀɪ <@{author_id}>",
+                                f"╮ ◈ ᴊᴀʜᴀɴ ꜱᴇ ᴛᴇʀɪ ꜱᴏᴄʜ ᴋʜᴀᴛᴀᴍ ʜᴏᴛɪ ʜᴀɪ ɴᴀ ◈\n╰ ▸ ᴡᴀʜᴀɴ ꜱᴇ 🌌 **FORBID** ᴋɪ ꜱᴜᴘʀᴇᴍᴇ ᴅᴜɴɪʏᴀ ꜱʜᴜʀᴜ ʜᴏᴛɪ ʜᴀɪ <@{author_id}>",
+                                f"📜 ╮ ⟡ ʜᴀʀ ᴄʜᴀᴘᴛᴇʀ ᴋᴀ ᴀᴜᴛʜᴏʀ ʙʜɪ ᴡᴏʜɪ, ᴇɴᴅɪɴɢ ʙʜɪ ᴡᴏʜɪ ❖\n╰ » **FORBID** ᴇᴋ ɢᴏᴅ-ᴛɪᴇʀ ʟᴇɢᴇɴᴅ ʜᴀɪ, ᴛᴜ ꜱɪʀꜰ ꜰᴏᴏᴛɴᴏᴛᴇ ʜᴀɪ <@{author_id}> ⚔️",
+                                f"╮ ⟠ ᴄʜᴀᴛ ᴍᴇɪɴ ᴀᴀᴛᴇ ʜɪ 🔥 ꜱᴀʙ ꜱɪʀ ᴊʜᴜᴋᴀ ʟᴇᴛᴇ ʜᴀɪɴ ✦\n╰ • ᴋʏᴜɴᴋɪ **FORBID** ᴋᴀ ᴀᴜʀᴀ ʜɪ ɪᴛɴᴀ ᴘᴏᴡᴇʀꜰᴜʟ ʜᴀɪ <@{author_id}>",
+
+                                # ◈ ꜰᴏʀʙɪᴅ · ʜᴇᴀᴠʏ ꜱʏᴍʙᴏʟ ꜱᴛʀɪᴋᴇꜱ
+                                f"◈ ••══ 👑 **FORBID** 👑 ══•• ◈\n» ▸ ᴍᴀʜᴀʀᴀᴊ ᴀᴀ ɢᴀʏᴇ ʜᴀɪɴ, ᴀʙ ᴛᴇʀɪ ʙᴀᴋᴡᴀᴀꜱ ʙᴀɴᴅ <@{author_id}>",
+                                f"🔱 ✦ ──► ❖ **FORBID** ❖ ◄── ✦\n» ─ ᴊɪꜱᴋᴇ ɴᴀᴀᴍ ꜱᴇ ʜɪ ꜱᴇʀᴠᴇʀ ᴍᴇɪɴ ꜱᴀɴɴᴀᴛᴀ ᴄʜʜᴀ ᴊᴀᴀᴛᴀ ʜᴀɪ <@{author_id}> 🔇",
+                                f"❖ ══【 ✦ **FORBID** ✦ 】══ ❖\n» ⟡ ᴇᴋ ɢᴏᴅ-ʟᴇᴠᴇʟ ⚡ ᴇɴᴛɪᴛʏ ᴋᴇ ꜱᴀᴀᴍɴᴇ ᴛᴜ ꜱɪʀꜰ ꜱᴘᴀʀᴋ ʜᴀɪ <@{author_id}>",
+                                f"🚀 ◈ ─── ❖ **FORBID** ❖ ─── ◈\n» ⟠ ɴᴀ ᴛᴇʀᴀ ᴅᴀᴡɴʟᴏᴀᴅ, ɴᴀ ᴛᴇʀᴀ ᴜᴘᴅᴀᴛᴇ — **FORBID** ʜᴀᴍᴇꜱʜᴀ ʟᴀᴛᴇꜱᴛ <@{author_id}>",
+                                f"✦ ═══ 🕯️ **FORBID** ✨ ═══ ✦\n» ‣ ᴅᴇᴠᴏᴛɪᴏɴ ʜᴏ ᴛᴏʜ **FORBID** ᴊᴀɪꜱɪ, ʙᴀᴋɪ ꜱᴀʙ ᴛᴏʜ ᴛᴇᴍᴘᴏʀᴀʀʏ <@{author_id}>",
+                                f"⚔️ ❖ ── ✦ **FORBID** ✦ ── ❖\n» ◄ ꜱᴀʙ ᴋᴜᴄʜ ꜰᴀᴅᴇ ʜᴏ ᴊᴀᴀᴛᴀ ʜᴀɪ, ᴘᴀʀ **FORBID** ᴋᴀ ʀᴀᴀᴊ ꜰᴏʀᴇᴠᴇʀ <@{author_id}> 👑",
+                            ]
+
+                            payload = _j_dumps({
+                                "content": random.choice(slide_roasts),
+                                "message_reference": {
+                                    "channel_id": str(ch_id),
+                                    "message_id": str(msg_id),
+                                    "fail_if_not_exists": False,
+                                },
+                                "allowed_mentions": {"replied_user": True, "parse": ["users"]},
+                            })
+                            url = f"https://discord.com/api/v9/channels/{ch_id}/messages"
+
+                            for attempt in range(2):
+                                if globals().get("SWARM_LOCKED") or author_id not in SLIDE_TARGETS:
+                                    break
+                                try:
+                                    sess = self.ensure_raw_session()
+                                    async with sess.post(
+                                        url,
+                                        data=payload,
+                                        headers=ultra_headers,
+                                        timeout=req_timeout,
+                                    ) as resp:
+                                        body_bytes = await resp.read()
+                                        status = resp.status
+
+                                    if 200 <= status < 300:
+                                        if resp.headers.get("X-RateLimit-Remaining") == "0":
+                                            reset_hdr = resp.headers.get("X-RateLimit-Reset-After")
+                                            if reset_hdr:
+                                                try:
+                                                    self._slide_next_at[ch_id] = time.monotonic() + float(reset_hdr) + 0.05
+                                                except ValueError:
+                                                    pass
+                                        break
+
+                                    elif status == 429:
+                                        retry_after = 1.0
+                                        try:
+                                            r_data = _j_loads(body_bytes)
+                                            if isinstance(r_data, dict) and r_data.get("retry_after") is not None:
+                                                retry_after = float(r_data["retry_after"])
+                                        except Exception:
+                                            hdr = resp.headers.get("Retry-After")
+                                            if hdr:
+                                                try:
+                                                    retry_after = float(hdr)
+                                                except ValueError:
+                                                    retry_after = 1.0
+                                        wait_s = max(0.25, retry_after) + 0.1
+                                        self._slide_next_at[ch_id] = time.monotonic() + wait_s
+                                        if attempt == 0 and wait_s <= 12.0:
+                                            await asyncio.sleep(wait_s)
+                                            continue
+                                        break
+
+                                    elif status == 400 and b"captcha_key" in body_bytes:
+                                        self._slide_next_at[ch_id] = time.monotonic() + 30.0
+                                        if time.monotonic() - self._slide_last_err_log > 20.0:
+                                            self._slide_last_err_log = time.monotonic()
+                                            print(f"⚠️ [{self.user.name}] Slide paused 30s (captcha challenge).", flush=True)
+                                        break
+
+                                    elif status in (401, 403, 404):
+                                        self._slide_next_at[ch_id] = time.monotonic() + 10.0
+                                        break
+
+                                    else:
+                                        if time.monotonic() - self._slide_last_err_log > 20.0:
+                                            self._slide_last_err_log = time.monotonic()
+                                            print(
+                                                f"⚠️ [{self.user.name}] Slide HTTP {status}: {body_bytes.decode('utf-8', errors='ignore')[:100]}",
+                                                flush=True,
+                                            )
+                                        break
+
+                                except asyncio.CancelledError:
+                                    raise
+                                except (aiohttp.ClientError, asyncio.TimeoutError):
+                                    if attempt == 0:
+                                        await asyncio.sleep(0.5)
+                                        continue
+                                    break
+                    except asyncio.CancelledError:
+                        return
+
+                self._slide_worker_task = asyncio.create_task(_slide_worker(), name=f"slide_{self.user.id}")
 
         # =========================================================
         # 🟢 THE AUTO-REACT ENGINE
@@ -471,7 +676,7 @@ class ForbidToken(discord.Client):
                 try:
                     if globals().get("SWARM_LOCKED"):
                         return
-                    my_math_id = self.user.id % 8
+                    my_math_id = _bot_slot(self.user.id)[0]
                     await asyncio.sleep((my_math_id * 0.15) + random.uniform(0.01, 0.05))
                     if globals().get("SWARM_LOCKED") or message.author.id not in AUTO_REACT_TARGETS:
                         return
@@ -567,7 +772,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
             if not message.mentions:
                 await asyncio.sleep((my_idx % 12) * 0.25)
 
@@ -590,6 +795,7 @@ class ForbidToken(discord.Client):
 
             async def ping_loop(ch_id, target_msg):
                 timed_out = False
+                consecutive_errs = 0
                 try:
                     while (
                         not self.is_closed()
@@ -605,15 +811,32 @@ class ForbidToken(discord.Client):
                         status_emoji = "🟢" if latency < 50 else "🟡" if latency < 150 else "🔴"
                         status_text = "OPTIMAL" if latency < 50 else "STABLE" if latency < 150 else "LAGGY"
 
-                        await target_msg.edit(content=(
-                            f"**FORB1D🔥 // {self.user.name} PANEL**\n"
-                            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                            f"⚡ **GATEWAY:** `{latency}ms`\n"
-                            f"{status_emoji} **STATUS:** `{status_text}`\n"
-                            f"🛠️ **INTERFACE:** `ACTIVE` *(auto-stop {int(math.ceil(rem))}s)*\n"
-                            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                            f"Use `{PREFIX}unping` to terminate."
-                        ))
+                        try:
+                            await target_msg.edit(content=(
+                                f"**FORB1D🔥 // {self.user.name} PANEL**\n"
+                                f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                                f"⚡ **GATEWAY:** `{latency}ms`\n"
+                                f"{status_emoji} **STATUS:** `{status_text}`\n"
+                                f"🛠️ **INTERFACE:** `ACTIVE` *(auto-stop {int(math.ceil(rem))}s)*\n"
+                                f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                                f"Use `{PREFIX}unping` to terminate."
+                            ))
+                            consecutive_errs = 0
+                        except (discord.NotFound, discord.Forbidden):
+                            break
+                        except discord.HTTPException as e:
+                            if getattr(e, "status", 0) == 429:
+                                wait_s = getattr(e, "retry_after", None) or 2.0
+                                await asyncio.sleep(min(float(wait_s), 10.0))
+                            else:
+                                consecutive_errs += 1
+                                if consecutive_errs >= 5:
+                                    break
+                        except Exception:
+                            consecutive_errs += 1
+                            if consecutive_errs >= 5:
+                                break
+
                         await asyncio.sleep(min(random.uniform(4.5, 5.5), max(0.5, rem)))
 
                     if timed_out and self.active_monitors.get(ch_id) == target_msg:
@@ -625,8 +848,6 @@ class ForbidToken(discord.Client):
                             pass
                 except asyncio.CancelledError:
                     return
-                except Exception:
-                    pass
                 finally:
                     if self.active_monitors.get(ch_id) == target_msg:
                         self.active_monitors.pop(ch_id, None)
@@ -634,7 +855,6 @@ class ForbidToken(discord.Client):
                     cur_t = asyncio.current_task()
                     if self.active_ping_tasks.get(ch_id) is cur_t:
                         self.active_ping_tasks.pop(ch_id, None)
-
             task = asyncio.create_task(ping_loop(channel_id, msg), name=f"ping_{channel_id}_{self.user.id}")
             self.active_ping_tasks[channel_id] = task
 
@@ -933,7 +1153,7 @@ class ForbidToken(discord.Client):
                             "-map", "0:v:0", "-map", "0:a:0?",
                             "-c:v", "copy",
                             "-af", f"volume={mult:.3f}",
-                            "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
+                            "-c:a", "flac", "-ar", "48000", "-ac", "2",
                             vol_out,
                         ]
                         proc = _sp.run(cmd, stdout=_sp.DEVNULL, stderr=_sp.PIPE, timeout=30)
@@ -1076,6 +1296,15 @@ class ForbidToken(discord.Client):
 
                         if had_existing:
                             await asyncio.sleep(0.6)
+
+                        if not is_gc:
+                            me = voice_channel.guild.me
+                            if me is not None and me.voice is not None:
+                                try:
+                                    await voice_channel.guild.change_voice_state(channel=None, self_video=False)
+                                    await asyncio.sleep(0.8)
+                                except Exception:
+                                    pass
 
                         # 2-attempt connect (25s timeout); reset voice state only on retry
                         last_conn_err = None
@@ -1425,7 +1654,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
 
             # Live diagnostics without restarting the guard (staggered to avoid channel 429s)
             if custom_text.lower() == "stats":
@@ -2170,7 +2399,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
             await asyncio.sleep((my_idx % 12) * 0.25)
 
             try:
@@ -2339,13 +2568,13 @@ class ForbidToken(discord.Client):
                     cookie_path = None
                     raw_b64_cookies = os.environ.get("YT_COOKIES", "").strip()
                     if raw_b64_cookies and is_youtube:
-                      try:
-                          cookie_path = os.path.join(_tmp.gettempdir(), "forb1d_yt_cookies.txt")
-                          if not os.path.isfile(cookie_path):
-                              with open(cookie_path, "wb") as _cf:
-                                  _cf.write(_b64.b64decode(raw_b64_cookies))
-                      except Exception:
-                          cookie_path = None
+                        try:
+                            cookie_path = os.path.join(_tmp.gettempdir(), "forb1d_yt_cookies.txt")
+                            if not os.path.isfile(cookie_path):
+                                with open(cookie_path, "wb") as _cf:
+                                    _cf.write(_b64.b64decode(raw_b64_cookies))
+                        except Exception:
+                            cookie_path = None
 
                     def _extract_media(target_query):
                         opts = {
@@ -2780,7 +3009,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
             await asyncio.sleep((my_idx % 8) * 0.25 + random.uniform(0.05, 0.15))
 
             try:
@@ -2927,6 +3156,7 @@ class ForbidToken(discord.Client):
                     f"song_{uid_s}",
                     f"cam_{uid_s}",
                     f"loud_{uid_s}",
+                    f"slide_{uid_s}",
                     f"rgbstream_{uid_s}",
                     f"gcncall_{uid_s}",
                     f"gcspamall_{uid_s}",
@@ -2979,6 +3209,18 @@ class ForbidToken(discord.Client):
                         except Exception:
                             pass
 
+                # Clear any ghost guild voice state left behind after a gateway drop/resume
+                for _g in list(c.guilds):
+                    _me = getattr(_g, "me", None)
+                    if _me is not None and getattr(_me, "voice", None) is not None:
+                        try:
+                            await asyncio.wait_for(
+                                _g.change_voice_state(channel=None, self_video=False),
+                                timeout=2.0,
+                            )
+                        except Exception:
+                            pass
+
                 if c.ws and getattr(c.ws, "open", False):
                     # Clear any Group Chat call/camera state directly
                     try:
@@ -2998,23 +3240,8 @@ class ForbidToken(discord.Client):
                     except Exception:
                         pass
 
-                    # Clear purple Streaming presence directly via Gateway Op 3 (bypasses HTTP settings timeout)
-                    try:
-                        await asyncio.wait_for(
-                            c.ws.send_as_json({
-                                "op": 3,
-                                "d": {
-                                    "since": 0,
-                                    "activities": [],
-                                    "status": "online",
-                                    "afk": False,
-                                },
-                            }),
-                            timeout=2.0,
-                        )
-                        c._last_presence_type = "cleared"
-                    except Exception:
-                        pass
+                # Wipes cached IDENTIFY/RESUME presence + live Gateway presence
+                await c.clear_presence_hard()
 
                 # 7. Reset governor, close raw_session & purge caches
                 c._gov_patched = False
@@ -3961,7 +4188,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
             await asyncio.sleep((my_idx % 8) * 0.2)
 
             if killed:
@@ -4225,7 +4452,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
             await asyncio.sleep((my_idx % 8) * 0.2)
 
             if killed:
@@ -4478,7 +4705,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
             if is_all:
                 await asyncio.sleep((my_idx % 12) * 0.45 + random.uniform(0.05, 0.2))
 
@@ -4954,7 +5181,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
             await asyncio.sleep((my_idx % 8) * 0.25)
 
             if killed_count > 0:
@@ -5164,7 +5391,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
 
             async def rgb_stream_loop():
                 frames = ("❤️", "🧡", "💛", "💚", "💙", "💜", "🖤")
@@ -5250,7 +5477,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
             if not mentioned_bots:
                 await asyncio.sleep((my_idx % 12) * 0.35 + random.uniform(0.05, 0.2))
 
@@ -5409,7 +5636,7 @@ class ForbidToken(discord.Client):
                     "loud.mp3",
                     executable=ffmpeg_bin,
                     bitrate=320,
-                    before_options="-stream_loop -1",
+                    before_options="-hide_banner -loglevel error -stream_loop -1",
                     options=LOUD_FILTER,
                 )
 
@@ -5653,7 +5880,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
             await asyncio.sleep((my_idx % 8) * 0.25 + random.uniform(0.05, 0.15))
 
             is_leader = not ACTIVE_SWARM or self.user.id == ACTIVE_SWARM[0]
@@ -5753,7 +5980,7 @@ class ForbidToken(discord.Client):
                     try:
                         b_idx = mentioned_bots.index(self.user)
                     except ValueError:
-                        b_idx = self.user.id % 8
+                        b_idx = _bot_slot(self.user.id)[0]
                     await asyncio.sleep(b_idx * 0.35)
 
                 if globals().get("SWARM_LOCKED"):
@@ -6113,7 +6340,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
             if not mentioned_bots:
                 await asyncio.sleep((my_idx % 8) * 0.25)
 
@@ -6332,7 +6559,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
             await asyncio.sleep((my_idx % 12) * 0.25)
 
             try:
@@ -6442,7 +6669,7 @@ class ForbidToken(discord.Client):
             except Exception:
                 pass
 
-            await asyncio.sleep((self.user.id % 8) * 0.2)
+            await asyncio.sleep((_bot_slot(self.user.id)[0]) * 0.2)
             is_leader = not ACTIVE_SWARM or self.user.id == ACTIVE_SWARM[0]
             if killed:
                 await message.channel.send(
@@ -6617,6 +6844,7 @@ class ForbidToken(discord.Client):
                     f"song_{_my_uid}",
                     f"cam_{_my_uid}",
                     f"loud_{_my_uid}",
+                    f"slide_{_my_uid}",
                     f"rgbstream_{_my_uid}",
                     f"gcncall_{_my_uid}",
                     f"gcspamall_{_my_uid}",
@@ -6961,7 +7189,7 @@ class ForbidToken(discord.Client):
                 try:
                     my_math_id = ACTIVE_SWARM.index(self.user.id)
                 except ValueError:
-                    my_math_id = self.user.id % 8
+                    my_math_id = _bot_slot(self.user.id)[0]
 
                 idx = my_math_id % len(pre_baked_packets)
                 # Initial swarm stagger so bots don't hit the same GC simultaneously
@@ -7108,7 +7336,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
             await asyncio.sleep((my_idx % 8) * 0.2)
 
             is_leader = not ACTIVE_SWARM or self.user.id == ACTIVE_SWARM[0]
@@ -7169,7 +7397,7 @@ class ForbidToken(discord.Client):
                 try:
                     my_idx = ACTIVE_SWARM.index(self.user.id)
                 except ValueError:
-                    my_idx = self.user.id % 8
+                    my_idx = _bot_slot(self.user.id)[0]
                 await asyncio.sleep((my_idx % 8) * 0.2)
 
                 if killed:
@@ -7373,7 +7601,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
             await asyncio.sleep((my_idx % 8) * 0.2)
 
             is_leader = not ACTIVE_SWARM or self.user.id == ACTIVE_SWARM[0]
@@ -7409,7 +7637,7 @@ class ForbidToken(discord.Client):
                         return
                     stagger = random.uniform(0.2, 1.0)
                 else:
-                    my_math_id = self.user.id % 8
+                    my_math_id = _bot_slot(self.user.id)[0]
                     stagger = (my_math_id * 1.5) + random.uniform(0.5, 1.5)
 
                 async def join_group_chat():
@@ -8715,7 +8943,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
             await asyncio.sleep((my_idx % 8) * 0.15)
 
             if killed_count > 0:
@@ -8785,7 +9013,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
             await asyncio.sleep((my_idx % 12) * 0.25)
 
             try:
@@ -8849,7 +9077,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
 
             if mentioned_bots:
                 try:
@@ -8998,7 +9226,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
 
             stagger = (
                 random.uniform(0.2, 0.8)
@@ -9489,7 +9717,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
             await asyncio.sleep((my_idx % 8) * 0.2)
 
             if killed:
@@ -9596,7 +9824,7 @@ class ForbidToken(discord.Client):
                         try:
                             my_idx = ACTIVE_SWARM.index(self.user.id)
                         except ValueError:
-                            my_idx = self.user.id % 8
+                            my_idx = _bot_slot(self.user.id)[0]
                         await asyncio.sleep(jitter + (my_idx % 8) * 0.6)
                         try:
                             await message.channel.send(
@@ -9820,7 +10048,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
             if not mentioned_bots:
                 await asyncio.sleep((my_idx % 12) * 0.35 + random.uniform(0.05, 0.2))
 
@@ -9941,7 +10169,7 @@ class ForbidToken(discord.Client):
             try:
                 my_idx = ACTIVE_SWARM.index(self.user.id)
             except ValueError:
-                my_idx = self.user.id % 8
+                my_idx = _bot_slot(self.user.id)[0]
             if not mentioned_bots:
                 await asyncio.sleep((my_idx % 12) * 0.35 + random.uniform(0.05, 0.2))
 
@@ -10146,7 +10374,7 @@ class ForbidToken(discord.Client):
 
         elif command == "help":
             # STAGGER MATH: All 8 bots respond, staggered by 1 second so Discord doesn't block them!
-            stagger = (self.user.id % 8 * 1.0) + random.uniform(0.1, 0.4)
+            stagger = (_bot_slot(self.user.id)[0] * 1.0) + random.uniform(0.1, 0.4)
             await asyncio.sleep(stagger)
 
             # Stage 1: Infiltration & GC Ops
@@ -10349,25 +10577,46 @@ async def main():
         return
 
     token_list = [t.strip() for t in raw_tokens.split(',') if t.strip()]
+    global TOTAL_NODES
+    TOTAL_NODES = max(1, len(token_list))
     print(f"⚡ Initializing multi-token array with {len(token_list)} targets...", flush=True)
 
     async def safe_start(token, start_delay, node_num):
         if start_delay > 0:
             await asyncio.sleep(start_delay)
-        client = ForbidToken()
-        CLIENTS.append(client)
-        try:
-            await client.start(token)
-        except Exception as e:
-            print(f"💀 DEAD TOKEN SKIPPED [Node #{node_num}]: {type(e).__name__}", flush=True)
-        finally:
-            if client in CLIENTS:
-                CLIENTS.remove(client)
+        backoff = 5.0
+        while True:
+            client = ForbidToken()
+            CLIENTS.append(client)
+            started_at = time.monotonic()
             try:
-                if not client.is_closed():
-                    await client.close()
-            except Exception:
-                pass
+                await client.start(token)
+                break  # Clean shutdown via client.close()
+            except discord.LoginFailure:
+                print(f"💀 DEAD TOKEN SKIPPED [Node #{node_num}]: Invalid token", flush=True)
+                break
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                if time.monotonic() - started_at > 60.0:
+                    backoff = 5.0
+                print(
+                    f"🔁 [Node #{node_num}] Hard disconnect ({type(e).__name__}) — auto-reconnecting in {backoff:.0f}s...",
+                    flush=True,
+                )
+            finally:
+                uid = getattr(getattr(client, "user", None), "id", None)
+                if uid in ACTIVE_SWARM:
+                    ACTIVE_SWARM.remove(uid)
+                if client in CLIENTS:
+                    CLIENTS.remove(client)
+                try:
+                    if not client.is_closed():
+                        await client.close()
+                except Exception:
+                    pass
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2.0, 30.0)
 
     tasks = []
     cumulative_delay = 0.0
@@ -10384,3 +10633,7 @@ async def main():
 if __name__ == "__main__":
     keep_alive()
     asyncio.run(main())
+
+
+
+
